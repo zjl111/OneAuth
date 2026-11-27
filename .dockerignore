@@ -1,0 +1,9 @@
+node_modules
+sso-admin/dist
+sso-admin/node_modules
+.git
+*.tar.gz
+bin
+data
+keys
+.DS_Store
