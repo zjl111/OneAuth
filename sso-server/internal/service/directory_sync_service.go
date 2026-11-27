@@ -635,6 +635,12 @@ func (s *DirectorySyncService) storeSnapshot(snap *directorySnapshot, cfg Direct
 
 		rows := make([]model.DirectorySyncBuffer, 0, len(snap.Users))
 		seenExt := make(map[string]struct{})
+		// 已纳管用户即便部门被调到勾选范围外，也要留在缓冲表里：
+		// 否则 buffer 里"消失"会被 disableMissingUsers 误判为远端已删而禁用账号。
+		managedUsers, err := s.managedUserMatcher(tx, cfg)
+		if err != nil {
+			return err
+		}
 		for _, remote := range snap.Users {
 			externalID := getStringAny(remote, cfg.FieldMapping["external_id"])
 			if externalID == "" {
@@ -651,6 +657,14 @@ func (s *DirectorySyncService) storeSnapshot(snap *directorySnapshot, cfg Direct
 			seenExt[externalID] = struct{}{}
 			// 仅保留处于同步范围内（能解析到本地部门）的用户
 			deptID := s.resolveUserDepartment(tx, cfg, remote, deptResolver, mountID, true, nil)
+			if deptID == nil && managedUsers != nil && managedUsers(remote) {
+				var followErr error
+				deptResolver, followErr = s.ensureFollowedDepartmentSubtrees(tx, cfg, remote, deptResolver, mountID, false)
+				if followErr != nil {
+					return followErr
+				}
+				deptID = s.resolveUserDepartment(tx, cfg, remote, deptResolver, mountID, true, nil)
+			}
 			if deptID == nil {
 				continue
 			}
@@ -1080,7 +1094,13 @@ func (s *DirectorySyncService) fetchCombinedSnapshot(cfg DirectorySyncConfig) (*
 				roots = mapped
 			}
 		}
-		return filterDirectorySnapshot(snap, roots), nil
+		// 已同步过的用户要保留在快照里：即便其主部门被调到了未勾选范围，
+		// 也要能在 applySnapshot 中跟随迁移（而不是被范围过滤悄悄丢掉、本地还挂在旧部门）。
+		keepUser, err := s.managedUserMatcher(s.db, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return filterDirectorySnapshot(snap, roots, keepUser), nil
 	}
 	// 手动部门匹配模式：只拉取已勾选匹配的远端部门（含其下级），
 	// 避免把整个公司的用户都拉回来，再产生大量无关的“跳过”记录。
@@ -1103,6 +1123,15 @@ func (s *DirectorySyncService) fetchCombinedSnapshot(cfg DirectorySyncConfig) (*
 		if full, err2 := s.fetchSnapshotForRoots(cfg, []string{""}); err2 == nil {
 			snap = full
 		}
+	}
+	if cfg.MappingMode {
+		// 第三方平台支持服务端 root_path 过滤，兜底之外仍需本地按范围裁剪，
+		// 并保留已同步用户，保证其部门调整可以跟随迁移。
+		keepUser, err := s.managedUserMatcher(s.db, cfg)
+		if err != nil {
+			return nil, err
+		}
+		snap = filterDirectorySnapshot(snap, roots, keepUser)
 	}
 	return snap, nil
 }
@@ -1241,6 +1270,12 @@ func (s *DirectorySyncService) applySnapshot(tx *gorm.DB, cfg DirectorySyncConfi
 
 	seenUserIDs := make(map[string]bool)
 	previewUsers := make(map[string][]SyncPreviewUser)
+	// managedUsers：已由本同步源纳管（存在 user binding）的用户。这类用户即便被调到
+	// 未勾选的部门，也要继续跟随迁移，不能当成「不在同步范围」直接跳过。
+	managedUsers, err := s.managedUserMatcher(tx, cfg)
+	if err != nil {
+		return err
+	}
 	for _, remote := range snap.Users {
 		// 部分导入：白名单之外、未被勾选的用户直接跳过，不参与落库与结果树
 		if wlExt := firstNonEmpty(getStringAny(remote, cfg.FieldMapping["external_id"]), getStringAny(remote, "externalId"), getStringAny(remote, "userId")); wlExt != "" && whitelist != nil && !whitelist[wlExt] {
@@ -1248,8 +1283,18 @@ func (s *DirectorySyncService) applySnapshot(tx *gorm.DB, cfg DirectorySyncConfi
 		}
 		if cfg.MappingMode {
 			deptID := s.resolveUserDepartment(tx, cfg, remote, deptResolver, mountID, dryRun, summary)
+			if deptID == nil && managedUsers != nil && managedUsers(remote) {
+				// 未匹配到部门 + 已纳管用户：说明其部门被调到了勾选范围之外。
+				// 按「跟随用户」策略在新部门位置补齐子树，再重新解析并迁移。
+				var followErr error
+				deptResolver, followErr = s.ensureFollowedDepartmentSubtrees(tx, cfg, remote, deptResolver, mountID, dryRun)
+				if followErr != nil {
+					return followErr
+				}
+				deptID = s.resolveUserDepartment(tx, cfg, remote, deptResolver, mountID, dryRun, summary)
+			}
 			if deptID == nil {
-				// 手动匹配模式：未勾选部门下的用户完全忽略——不同步、不计入跳过、不列出。
+				// 手动匹配模式：未勾选部门下的「未纳管」用户完全忽略——不同步、不计入跳过、不列出。
 				continue
 			}
 			// 记录到预览树：按用户真实远端部门归类（便于树形展示「选中部门下的全部用户」）
@@ -1293,8 +1338,158 @@ func (s *DirectorySyncService) applySnapshot(tx *gorm.DB, cfg DirectorySyncConfi
 	return nil
 }
 
-// ensureAutomaticDepartments 将远端部门树按层级同步到指定本地挂载部门下。
-// 企微部门 ID 作为稳定绑定键：远端改名/移动时更新同一个本地部门，不重复创建。
+// managedUserMatcher 返回「该远端用户是否已被本同步源纳管」的判定函数。
+// 判定口径与 applyRemoteUser 的查找链一致：先看 user binding（主依据），再看
+// domain_account / email / username 兜底，用于覆盖历史数据缺 binding 的情况。
+// 自动组织模式没有范围过滤问题，直接返回 nil，调用方无需判断。
+// db 必须是当前上下文连接：在事务中调用时传 tx，否则 SQLite 会因另开连接抢写锁而卡死。
+func (s *DirectorySyncService) managedUserMatcher(db *gorm.DB, cfg DirectorySyncConfig) (func(map[string]any) bool, error) {
+	if !cfg.MappingMode {
+		return nil, nil
+	}
+	var bindings []model.DirectorySyncBinding
+	if err := db.Where("provider = ? AND external_type = ?", cfg.PlatformType, "user").Find(&bindings).Error; err != nil {
+		return nil, err
+	}
+	bound := make(map[string]uuid.UUID, len(bindings))
+	for _, b := range bindings {
+		bound[b.ExternalID] = b.LocalID
+	}
+	if len(bound) == 0 {
+		// 尚未纳管任何用户（首次同步）：不需要保留任何范围外用户。
+		return func(map[string]any) bool { return false }, nil
+	}
+	return func(remote map[string]any) bool {
+		externalID := firstNonEmpty(getStringAny(remote, cfg.FieldMapping["external_id"]), getStringAny(remote, "externalId"), getStringAny(remote, "userId"))
+		if externalID == "" {
+			return false
+		}
+		if _, ok := bound[externalID]; ok {
+			return true
+		}
+		// 兜底：历史数据可能没有 user binding，用与 applyRemoteUser 相同的字段再认一次。
+		var count int64
+		q := db.Model(&model.User{}).Where("domain_account = ?", externalID)
+		if err := q.Count(&count).Error; err == nil && count > 0 {
+			return true
+		}
+		if email := strings.TrimSpace(getStringAny(remote, cfg.FieldMapping["email"])); email != "" {
+			count = 0
+			if err := db.Model(&model.User{}).Where("email = ?", email).Count(&count).Error; err == nil && count > 0 {
+				return true
+			}
+		}
+		sourceUsername := firstNonEmpty(getStringAny(remote, cfg.FieldMapping["username"]), externalID)
+		count = 0
+		if err := db.Model(&model.User{}).Where("username = ?", strings.ToLower(sourceUsername)).Count(&count).Error; err == nil && count > 0 {
+			return true
+		}
+		return false
+	}, nil
+}
+
+// ensureFollowedDepartmentSubtrees 为「已纳管但部门被调到勾选范围外」的用户补齐本地部门子树。
+// 规则与 ensureMappedDepartmentSubtrees 的子树逻辑一致：以最长命中的已映射根为挂载点，
+// 逐级按名称 find-or-create，因此远端改名/新增层级时会自然生成新部门，而不是把用户丢回旧部门。
+// 注意：resolver 是写时复制——返回新 map，调用方必须使用返回值。
+// 返回扩充后的 resolver（调用后用原路径重新解析即可命中新建的部门）。
+func (s *DirectorySyncService) ensureFollowedDepartmentSubtrees(tx *gorm.DB, cfg DirectorySyncConfig, remote map[string]any, resolver map[string]*mappingTarget, mountID *uuid.UUID, dryRun bool) (map[string]*mappingTarget, error) {
+	paths := make([]string, 0, 2)
+	if primary := strings.TrimSpace(getStringAny(remote, cfg.FieldMapping["department_path"])); primary != "" {
+		paths = append(paths, primary)
+	}
+	for _, path := range getStringListAny(remote, cfg.FieldMapping["department_paths"]) {
+		if path = strings.TrimSpace(path); path != "" && path != paths[0] {
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) == 0 {
+		return resolver, nil
+	}
+
+	// 先算出各路径对应的已映射根（最长前缀），按路径长度升序建，保证父级先就位。
+	// 完全不在任何已映射根下的路径（用户被调到未勾选部门）回退到挂载组织，
+	// 按远端相对路径逐级补齐——这样「跟随用户」不会因缺父节点而失效。
+	type followJob struct {
+		path      string
+		root      string
+		rootLocal uuid.UUID
+	}
+	jobs := make([]followJob, 0, len(paths))
+	for _, raw := range paths {
+		localPath := localDepartmentPath(raw, cfg.StripPrefix)
+		if localPath == "" {
+			continue
+		}
+		var bestKey string
+		var bestTarget *mappingTarget
+		for key, t := range resolver {
+			if key == "" {
+				continue
+			}
+			if localPath == key || strings.HasPrefix(localPath, key+"/") {
+				if len(key) > len(bestKey) {
+					bestKey, bestTarget = key, t
+				}
+			}
+		}
+		if bestTarget == nil || bestKey == "" {
+			// 兜底：挂载组织（没有配置挂载组织则建到根目录，与自动模式一致）。
+			if mountID == nil {
+				continue
+			}
+			jobs = append(jobs, followJob{path: localPath, root: "", rootLocal: *mountID})
+			continue
+		}
+		id := s.ensureTargetDept(tx, cfg, bestTarget, dryRun, nil)
+		if id == nil {
+			continue
+		}
+		jobs = append(jobs, followJob{path: localPath, root: bestKey, rootLocal: *id})
+	}
+	sort.Slice(jobs, func(i, j int) bool {
+		return pathDepth(jobs[i].root) < pathDepth(jobs[j].root)
+	})
+
+	for _, job := range jobs {
+		parentID := job.rootLocal
+		currentPath := job.root
+		relative := job.path
+		if job.root != "" {
+			relative = strings.TrimPrefix(job.path, job.root+"/")
+		}
+		if job.root != "" && !strings.HasPrefix(job.path, job.root+"/") {
+			// 路径就是已映射根本身，无需新建。
+			continue
+		}
+		for _, name := range strings.Split(relative, "/") {
+			if name = strings.TrimSpace(name); name == "" {
+				continue
+			}
+			if currentPath == "" {
+				currentPath = name
+			} else {
+				currentPath += "/" + name
+			}
+			if existing, ok := resolver[currentPath]; ok && existing.kind == "existing" {
+				parentID = existing.localID
+				continue
+			}
+			id, _, err := s.findOrCreateMappedChild(tx, parentID, name, dryRun)
+			if err != nil {
+				return resolver, err
+			}
+			resolver[currentPath] = &mappingTarget{kind: "existing", localID: id}
+			parentID = id
+			if !dryRun {
+				_ = s.upsertBinding(tx, cfg.PlatformType, "department", "mapped:path:"+currentPath, id, currentPath)
+			}
+		}
+	}
+	return resolver, nil
+}
+
+
 func (s *DirectorySyncService) ensureAutomaticDepartments(tx *gorm.DB, cfg DirectorySyncConfig, snap *directorySnapshot, mountID *uuid.UUID) (map[string]uuid.UUID, error) {
 	index, err := s.buildDepartmentPathIndex(tx, mountID)
 	if err != nil {
@@ -1390,7 +1585,7 @@ func flattenDirectoryDepartments(tree []DirectoryDepartment) []map[string]any {
 	return out
 }
 
-func filterDirectorySnapshot(snap *directorySnapshot, roots []string) *directorySnapshot {
+func filterDirectorySnapshot(snap *directorySnapshot, roots []string, keepUser func(map[string]any) bool) *directorySnapshot {
 	cleanRoots := make([]string, 0, len(roots))
 	for _, root := range roots {
 		root = "/" + strings.Trim(strings.TrimSpace(root), "/")
@@ -1418,7 +1613,9 @@ func filterDirectorySnapshot(snap *directorySnapshot, roots []string) *directory
 	}
 	for _, user := range snap.Users {
 		primary := getStringAny(user, "departmentPath")
-		if inScope(primary) {
+		// keepUser：手动映射模式下，「已同步过的用户即便调去了未勾选的部门」也保留，
+		// 其新部门在 applySnapshot 里按子树规则自动创建后再迁移，避免用户卡在旧部门上。
+		if inScope(primary) || (keepUser != nil && keepUser(user)) {
 			// 用户可能兼任多个区域的部门。选择北区同步时，仅保留北区范围内的
 			// departmentPaths，避免因兼职关系顺带在 OneAuth 创建范围外的南区/总部组织。
 			copyUser := make(map[string]any, len(user))
