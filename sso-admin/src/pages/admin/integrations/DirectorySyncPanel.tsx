@@ -31,9 +31,12 @@ import {
   ReloadOutlined,
   SaveOutlined,
   SyncOutlined,
+  TeamOutlined,
+  PlusOutlined,
 } from '@ant-design/icons';
 import {
   directorySyncApi,
+  type DepartmentGroupMapping,
   type DepartmentMapping,
   type DirectoryDepartment,
   type DirectorySyncConfig,
@@ -206,6 +209,7 @@ function emptyConfig(): DirectorySyncConfig {
     mapping_mode: false,
     department_mappings: [],
     default_group_ids: [],
+    group_mappings: [],
   };
 }
 
@@ -333,6 +337,10 @@ export default function DirectorySyncPanel() {
   const [mappingDraft, setMappingDraft] = useState<Record<string, { include: boolean; local_id: string }>>({});
   // 待创建部门（仅登记，不立即建库；立即同步且有用户时才真正创建）
   const [pendingDepts, setPendingDepts] = useState<Record<string, PendingDept>>({});
+  // 按部门分配用户组规则（独立状态，与 default_group_ids 一样驱动下拉并保存）
+  const [groupRuleOpen, setGroupRuleOpen] = useState(false);
+  const [groupRules, setGroupRules] = useState<DepartmentGroupMapping[]>([]);
+  const [savingGroupRules, setSavingGroupRules] = useState(false);
 
   const platformType = Form.useWatch('platform_type', form);
   const localTree = useMemo(() => localDeptTreeData(localDepartments), [localDepartments]);
@@ -347,6 +355,15 @@ export default function DirectorySyncPanel() {
         (m) => m.include && (m.local_department_id || (m.create_local && m.new_dept_name)),
       ).length,
     [departmentMappings],
+  );
+  // 「部门 → 用户组」规则里部门路径的候选：每个远端部门给两条——仅本部门、含全部子部门
+  const remotePathOptions = useMemo(
+    () =>
+      flattenRemoteDepts(remoteDepartments).flatMap((d) => [
+        { value: d.path, label: `${'　'.repeat(d.depth)}${d.name}` },
+        { value: `${d.path}/*`, label: `${'　'.repeat(d.depth)}${d.name}（含子部门）` },
+      ]),
+    [remoteDepartments],
   );
 
   const load = async () => {
@@ -383,6 +400,7 @@ export default function DirectorySyncPanel() {
       setLogs(syncLogs);
       setMappingMode(!!cfg.mapping_mode);
       setDepartmentMappings(cfg.department_mappings || []);
+      setGroupRules(cfg.group_mappings || []);
     } finally {
       setLoading(false);
     }
@@ -419,6 +437,7 @@ export default function DirectorySyncPanel() {
       const payload = buildSavePayload(allValues);
       payload.mapping_mode = mappingMode;
       payload.department_mappings = departmentMappings;
+      payload.group_mappings = groupRules;
       const saved = await directorySyncApi.saveConfig(payload);
       form.setFieldsValue({
         ...saved,
@@ -439,6 +458,39 @@ export default function DirectorySyncPanel() {
       await saveConfig(CONNECTION_FIELDS);
     } finally {
       setSavingConn(false);
+    }
+  };
+
+  // 用户组分配规则：增删改 + 保存（绕过表单校验，直接提交整份配置，避免被连接配置的必填项卡住）
+  const updateGroupRule = (idx: number, patch: Partial<DepartmentGroupMapping>) => {
+    setGroupRules((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+  };
+
+  const saveGroupRules = async () => {
+    const cleaned = groupRules
+      .map((r) => ({
+        remote_path: (r.remote_path || '').trim(),
+        group_ids: (r.group_ids || []).filter(Boolean),
+      }))
+      .filter((r) => r.remote_path !== '' && r.group_ids.length > 0);
+    setSavingGroupRules(true);
+    try {
+      const current = form.getFieldsValue(true) as DirectorySyncConfig;
+      const payload = buildSavePayload({ ...current, group_mappings: cleaned });
+      payload.mapping_mode = mappingMode;
+      payload.department_mappings = departmentMappings;
+      payload.group_mappings = cleaned;
+      const saved = await directorySyncApi.saveConfig(payload);
+      setGroupRules(saved.group_mappings || []);
+      form.setFieldsValue({
+        ...saved,
+        api_key: '',
+        field_mapping: { ...defaultMapping, ...saved.field_mapping },
+      });
+      message.success('用户组规则已保存');
+      setGroupRuleOpen(false);
+    } finally {
+      setSavingGroupRules(false);
     }
   };
 
@@ -1651,6 +1703,9 @@ export default function DirectorySyncPanel() {
           <Button icon={<ApartmentOutlined />} onClick={openMatchModal} disabled={remoteDepartments.length === 0}>
             部门匹配（{matchedCount}）
           </Button>
+          <Button icon={<TeamOutlined />} onClick={() => setGroupRuleOpen(true)}>
+            用户组分配（{groupRules.filter((r) => r.remote_path && r.group_ids.length > 0).length}）
+          </Button>
           <Button icon={<EditOutlined />} onClick={() => setMappingOpen(true)}>
             字段映射
           </Button>
@@ -1662,6 +1717,98 @@ export default function DirectorySyncPanel() {
           </Button>
         </Space>
       </div>
+
+      {/* 用户组分配弹窗：按远端部门路径把用户自动加入对应用户组 */}
+      <Modal
+        title="按部门分配用户组"
+        open={groupRuleOpen}
+        width={860}
+        onCancel={() => setGroupRuleOpen(false)}
+        onOk={saveGroupRules}
+        okText="保存规则"
+        cancelText="取消"
+        confirmLoading={savingGroupRules}
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="同步时按用户「最终挂载的部门」自动加组"
+          description={
+            <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+              路径末尾加 <b>*</b> 表示「该部门及其全部子部门」都命中，例如 <code>/FIT2CLOUD/南北区/*</code>；
+              不加 <b>*</b> 则只匹配该部门本身。多条规则可同时命中，成员取并集。<br />
+              默认用户组始终叠加生效。用户被调离部门后，同步写入的成员关系会自动退出该组；管理员在用户组页面手工添加的成员不会被同步移除。
+            </div>
+          }
+        />
+        <Table
+          rowKey={(_, idx) => String(idx)}
+          pagination={false}
+          dataSource={groupRules}
+          size="small"
+          locale={{ emptyText: '还没有规则，点下方「新增一行」开始配置' }}
+          columns={[
+            {
+              title: '远端部门路径',
+              width: '52%',
+              render: (_, __, idx) => (
+                <AutoComplete
+                  value={groupRules[idx]?.remote_path}
+                  onChange={(v) => updateGroupRule(idx, { remote_path: v })}
+                  options={remotePathOptions}
+                  placeholder="如 /FIT2CLOUD/南北区/销售七部/*"
+                  style={{ width: '100%' }}
+                  filterOption={(input, option) =>
+                    String(option?.value || '').toLowerCase().includes(input.toLowerCase())
+                  }
+                />
+              ),
+            },
+            {
+              title: '加入用户组',
+              render: (_, __, idx) => (
+                <Select
+                  mode="multiple"
+                  allowClear
+                  value={groupRules[idx]?.group_ids || []}
+                  onChange={(v) => updateGroupRule(idx, { group_ids: v })}
+                  options={userGroups.map((g) => ({ label: g.name, value: g.id }))}
+                  placeholder={userGroups.length ? '选择用户组' : '暂无用户组'}
+                  showSearch
+                  optionFilterProp="label"
+                  style={{ width: '100%' }}
+                />
+              ),
+            },
+            {
+              title: '',
+              width: 56,
+              render: (_, __, idx) => (
+                <Button
+                  type="text"
+                  danger
+                  icon={<DeleteOutlined />}
+                  onClick={() => setGroupRules((prev) => prev.filter((__, i) => i !== idx))}
+                />
+              ),
+            },
+          ]}
+        />
+        <Button
+          type="dashed"
+          icon={<PlusOutlined />}
+          style={{ marginTop: 12, width: '100%' }}
+          onClick={() => setGroupRules((prev) => [...prev, { remote_path: '', group_ids: [] }])}
+        >
+          新增一行
+        </Button>
+        {remoteDepartments.length === 0 && (
+          <div style={{ marginTop: 8, color: '#94a3b8', fontSize: 12 }}>
+            提示：先点「拉取远端部门」，路径下拉才会有候选；也可以直接手工输入路径。
+          </div>
+        )}
+      </Modal>
 
       {/* 字段映射弹窗 */}
       <Modal

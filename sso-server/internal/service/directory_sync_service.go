@@ -100,6 +100,19 @@ type DirectorySyncConfig struct {
 	DepartmentMappings      []DepartmentMapping `json:"department_mappings"`
 	// DefaultGroupIDs 同步导入的用户自动加入的用户组（按组 ID）。为空则不自动加组。
 	DefaultGroupIDs []string `json:"default_group_ids"`
+	// GroupMappings 按远端部门路径分配用户组：用户「最终挂载的远端部门路径」命中规则时，
+	// 追加对应用户组（与 DefaultGroupIDs 叠加，默认组始终生效）。
+	GroupMappings []DepartmentGroupMapping `json:"group_mappings"`
+}
+
+// DepartmentGroupMapping 一条「远端部门路径 → 用户组」规则。
+//   - RemotePath 末端为 "*" 表示该部门及其全部子部门命中（如 /FIT2CLOUD/南北区/*）；
+//     不带 "*" 时仅该部门本身命中，子部门不自动继承，避免"给一级部门配个组就全网都进去了"。
+//   - 多条规则可同时命中，成员关系取并集。
+//   - 只有由同步维护的成员关系会被回收：用户调离后自动退出，管理员手工加进组的成员不受影响。
+type DepartmentGroupMapping struct {
+	RemotePath string   `json:"remote_path"`
+	GroupIDs   []string `json:"group_ids"`
 }
 
 // DepartmentMapping 部门手动匹配：将某一个远端部门一对一映射到本地部门。
@@ -296,6 +309,9 @@ func (s *DirectorySyncService) LoadConfig(maskSecret bool) DirectorySyncConfig {
 	if raw := s.configRepo.Get("directory_sync", "default_group_ids"); raw != "" {
 		_ = json.Unmarshal([]byte(raw), &cfg.DefaultGroupIDs)
 	}
+	if raw := s.configRepo.Get("directory_sync", "group_mappings"); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &cfg.GroupMappings)
+	}
 	return cfg
 }
 
@@ -322,6 +338,7 @@ func (s *DirectorySyncService) SaveConfig(in DirectorySyncConfig) error {
 	mapping, _ := json.Marshal(in.FieldMapping)
 	mappings, _ := json.Marshal(in.DepartmentMappings)
 	defaultGroups, _ := json.Marshal(in.DefaultGroupIDs)
+	groupMappings, _ := json.Marshal(in.GroupMappings)
 	items := map[string]string{
 		"enabled":                   strconv.FormatBool(in.Enabled),
 		"platform_type":             strings.TrimSpace(in.PlatformType),
@@ -337,6 +354,7 @@ func (s *DirectorySyncService) SaveConfig(in DirectorySyncConfig) error {
 		"mapping_mode":              strconv.FormatBool(in.MappingMode),
 		"department_mappings":       string(mappings),
 		"default_group_ids":         string(defaultGroups),
+		"group_mappings":            string(groupMappings),
 	}
 	for k, v := range items {
 		if err := s.configRepo.Set("directory_sync", k, v); err != nil {
@@ -1811,7 +1829,7 @@ func (s *DirectorySyncService) applyRemoteUser(tx *gorm.DB, cfg DirectorySyncCon
 		if err := tx.Create(user).Error; err != nil {
 			return fmt.Errorf("创建用户 %s 失败: %w", nickname, err)
 		}
-		if err := s.assignGroups(tx, cfg, user.ID, groupIDs); err != nil {
+		if err := s.assignGroups(tx, cfg, user.ID, groupIDs, remote); err != nil {
 			return err
 		}
 		return s.upsertBinding(tx, cfg.PlatformType, "user", externalID, user.ID, "")
@@ -1868,29 +1886,51 @@ func (s *DirectorySyncService) applyRemoteUser(tx *gorm.DB, cfg DirectorySyncCon
 	if err := tx.Save(user).Error; err != nil {
 		return fmt.Errorf("更新用户 %s 失败: %w", nickname, err)
 	}
-	if err := s.assignGroups(tx, cfg, user.ID, groupIDs); err != nil {
+	if err := s.assignGroups(tx, cfg, user.ID, groupIDs, remote); err != nil {
+		return err
+	}
+	// 按「部门 → 用户组」回收：只回收同步写入的成员关系，用户调离即自动退出旧组，
+	// 管理员手工加进组的成员不受影响。
+	if err := s.reconcileUserGroups(tx, cfg, user.ID, remote); err != nil {
 		return err
 	}
 	return s.upsertBinding(tx, cfg.PlatformType, "user", externalID, user.ID, "")
 }
 
-// assignDefaultGroups 将同步用户加入配置里指定的默认用户组。
-// 采用「追加成员」方式（INSERT OR IGNORE / ON CONFLICT DO NOTHING），不会移除用户已有的其它组成员关系；
-// 仅当组确实存在时才追加，避免产生孤儿成员关系。
 // assignGroups 将用户加入指定用户组；若 groupIDs 为空则回退到配置中的默认用户组。
-func (s *DirectorySyncService) assignGroups(tx *gorm.DB, cfg DirectorySyncConfig, userID uuid.UUID, groupIDs []string) error {
-	ids := groupIDs
-	if len(ids) == 0 {
-		ids = cfg.DefaultGroupIDs
-	}
-	if s.groupRepo == nil || len(ids) == 0 {
+//
+// 语义（v1.0.38 起）：默认组 + 按部门规则命中的组「叠加」，全部按「追加」方式写入，
+// 不回收成员（回收由 reconcileUserGroups 统一处理）。
+//   - groupIDs 非空时表示调用方（导入弹窗）明确指定了组，此时不再叠加默认组；
+//   - remote 用于按远端部门路径匹配 GroupMappings，传 nil 表示不做部门规则匹配。
+func (s *DirectorySyncService) assignGroups(tx *gorm.DB, cfg DirectorySyncConfig, userID uuid.UUID, groupIDs []string, remote map[string]any) error {
+	if s.groupRepo == nil {
 		return nil
 	}
+	ids := make([]string, 0, len(groupIDs)+len(cfg.DefaultGroupIDs))
+	if len(groupIDs) > 0 {
+		ids = append(ids, groupIDs...)
+	} else {
+		ids = append(ids, cfg.DefaultGroupIDs...)
+	}
+	if remote != nil {
+		ids = append(ids, s.matchGroupIDsByDepartment(cfg, remote)...)
+	}
+	return s.addGroupsTx(tx, ids, userID)
+}
+
+// addGroupsTx 逐个校验组存在后追加成员关系（同步来源，可被调离时回收）。
+func (s *DirectorySyncService) addGroupsTx(tx *gorm.DB, ids []string, userID uuid.UUID) error {
+	seen := make(map[uuid.UUID]struct{}, len(ids))
 	for _, raw := range ids {
 		gid, err := uuid.Parse(strings.TrimSpace(raw))
-		if err != nil {
+		if err != nil || gid == uuid.Nil {
 			continue
 		}
+		if _, dup := seen[gid]; dup {
+			continue
+		}
+		seen[gid] = struct{}{}
 		exists, err := userGroupExistsTx(tx, gid)
 		if err != nil {
 			return err
@@ -1898,30 +1938,133 @@ func (s *DirectorySyncService) assignGroups(tx *gorm.DB, cfg DirectorySyncConfig
 		if !exists {
 			continue
 		}
-		if err := s.groupRepo.AddMemberTx(tx, gid, userID); err != nil {
+		if err := s.groupRepo.AddSyncMemberTx(tx, gid, userID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *DirectorySyncService) assignDefaultGroups(tx *gorm.DB, cfg DirectorySyncConfig, userID uuid.UUID) error {
-	if s.groupRepo == nil || len(cfg.DefaultGroupIDs) == 0 {
+// matchGroupIDsByDepartment 返回用户「最终挂载的远端部门路径」所命中的用户组。
+//
+// 规则匹配口径（与部门挂载保持一致，都是"取最具体"）：
+//   - 候选路径 = 主部门路径 + 兼职路径中深度最大的那个（即 resolveUserDepartment 选中的同一个）；
+//   - 规则路径以 "*" 结尾表示「该部门及全部子部门命中」，否则只匹配该部门本身；
+//   - 多条规则可同时命中，结果取并集。
+func (s *DirectorySyncService) matchGroupIDsByDepartment(cfg DirectorySyncConfig, remote map[string]any) []string {
+	if len(cfg.GroupMappings) == 0 || remote == nil {
 		return nil
 	}
+	primaryField := cfg.FieldMapping["department_path"]
+	if primaryField == "" {
+		primaryField = "departmentPath"
+	}
+	pathsField := cfg.FieldMapping["department_paths"]
+	if pathsField == "" {
+		pathsField = "departmentPaths"
+	}
+	paths := make([]string, 0, 4)
+	if p := strings.TrimSpace(getStringAny(remote, primaryField)); p != "" {
+		paths = append(paths, p)
+	}
+	for _, p := range getStringListAny(remote, pathsField) {
+		if p = strings.TrimSpace(p); p != "" {
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	// 只按最终挂载部门算：取最深（最具体）的那条路径，与 resolveUserDepartment 的选法一致。
+	best := paths[0]
+	bestDepth := pathDepth(localDepartmentPath(best, cfg.StripPrefix))
+	bestLocal := localDepartmentPath(best, cfg.StripPrefix)
+	for _, p := range paths[1:] {
+		local := localDepartmentPath(p, cfg.StripPrefix)
+		d := pathDepth(local)
+		if d > bestDepth || (d == bestDepth && len(local) > len(bestLocal)) {
+			best, bestDepth, bestLocal = p, d, local
+		}
+	}
+	local := localDepartmentPath(best, cfg.StripPrefix)
+	if local == "" {
+		return nil
+	}
+
+	out := make([]string, 0, 4)
+	seen := make(map[string]struct{}, 4)
+	for _, m := range cfg.GroupMappings {
+		if len(m.GroupIDs) == 0 {
+			continue
+		}
+		// 规则与候选统一到「去掉 strip_prefix 的本地坐标」再比较，
+		// 避免用户填带前缀的远端路径、候选却已去前缀导致永不命中。
+		rule := strings.TrimSpace(strings.ReplaceAll(m.RemotePath, "\\", "/"))
+		if rule == "" {
+			continue
+		}
+		localRule := localDepartmentPath(rule, cfg.StripPrefix)
+		if localRule == "" {
+			continue
+		}
+		// 末尾 "*" = 该部门及其全部子部门命中；否则仅该部门本身命中。
+		includeChildren := strings.HasSuffix(localRule, "*")
+		base := strings.TrimRight(strings.TrimSuffix(localRule, "*"), "/")
+		matched := false
+		if includeChildren {
+			matched = local == base || strings.HasPrefix(local, base+"/")
+		} else {
+			matched = local == base
+		}
+		if !matched {
+			continue
+		}
+		for _, gid := range m.GroupIDs {
+			gid = strings.TrimSpace(gid)
+			if gid == "" {
+				continue
+			}
+			if _, dup := seen[gid]; dup {
+				continue
+			}
+			seen[gid] = struct{}{}
+			out = append(out, gid)
+		}
+	}
+	return out
+}
+
+// reconcileUserGroups 按「部门 → 用户组」规则回收同步写入的成员关系。
+//
+// 只回收 source='sync' 的成员：管理员手工加进组的成员（source=manual，含历史空值）
+// 一律不动，避免同步把人工授权冲掉。用户调离部门后，下一次同步即自动退出旧组。
+func (s *DirectorySyncService) reconcileUserGroups(tx *gorm.DB, cfg DirectorySyncConfig, userID uuid.UUID, remote map[string]any) error {
+	if s.groupRepo == nil || len(cfg.GroupMappings) == 0 {
+		return nil
+	}
+	want := make(map[string]struct{})
 	for _, raw := range cfg.DefaultGroupIDs {
-		gid, err := uuid.Parse(strings.TrimSpace(raw))
-		if err != nil {
+		if gid, err := uuid.Parse(strings.TrimSpace(raw)); err == nil {
+			want[gid.String()] = struct{}{}
+		}
+	}
+	for _, raw := range s.matchGroupIDsByDepartment(cfg, remote) {
+		if gid, err := uuid.Parse(strings.TrimSpace(raw)); err == nil {
+			want[gid.String()] = struct{}{}
+		}
+	}
+	var stale []uuid.UUID
+	if err := tx.Model(&model.UserGroupMember{}).
+		Where("user_id = ? AND source = ?", userID, repository.GroupMemberSourceSync).
+		Pluck("user_group_id", &stale).Error; err != nil {
+		return err
+	}
+	for _, gid := range stale {
+		if _, keep := want[gid.String()]; keep {
 			continue
 		}
-		exists, err := userGroupExistsTx(tx, gid)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			continue
-		}
-		if err := s.groupRepo.AddMemberTx(tx, gid, userID); err != nil {
+		if err := tx.Exec("DELETE FROM sso_user_group_members WHERE user_group_id = ? AND user_id = ? AND source = ?",
+			gid, userID, repository.GroupMemberSourceSync).Error; err != nil {
 			return err
 		}
 	}

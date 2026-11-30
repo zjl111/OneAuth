@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"time"
+
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
@@ -94,49 +96,76 @@ func (r *UserGroupRepository) ListMembers(id uuid.UUID) ([]model.User, error) {
 	return g.Members, nil
 }
 
-// SetMembers 全量重置组成员列表
+// SetMembers 全量重置组成员列表（管理员手工操作）。
+// 手工设置意味着管理员认领了这份名单，因此：
+//   - 本次提交的成员来源统一置为 manual（此后目录同步不会再回收他们）；
+//   - 不在本次名单里的成员全部移除（包括同步写入的）。
 func (r *UserGroupRepository) SetMembers(id uuid.UUID, userIDs []uuid.UUID) error {
-	group := &model.UserGroup{ID: id}
 	userIDs = uniqUUIDs(userIDs)
-	var users []model.User
-	if len(userIDs) > 0 {
-		if err := r.db.Where("id IN ?", userIDs).Find(&users).Error; err != nil {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		kept := make(map[string]struct{}, len(userIDs))
+		for _, uid := range userIDs {
+			kept[uid.String()] = struct{}{}
+		}
+		var existing []model.UserGroupMember
+		if err := tx.Where("user_group_id = ?", id).Find(&existing).Error; err != nil {
 			return err
 		}
-	}
-	return r.db.Model(group).Association("Members").Replace(&users)
+		for _, m := range existing {
+			if _, ok := kept[m.UserID.String()]; ok {
+				continue
+			}
+			if err := tx.Exec("DELETE FROM sso_user_group_members WHERE user_group_id = ? AND user_id = ?", id, m.UserID).Error; err != nil {
+				return err
+			}
+		}
+		// 只保留真实存在的用户，避免产生孤儿成员关系
+		var valid []uuid.UUID
+		if len(userIDs) > 0 {
+			if err := tx.Model(&model.User{}).Where("id IN ?", userIDs).Pluck("id", &valid).Error; err != nil {
+				return err
+			}
+		}
+		for _, uid := range valid {
+			if err := upsertGroupMember(tx, id, uid, GroupMemberSourceManual); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
-// AddMember 往组里追加一个成员（不覆盖已有的）
+// 成员来源常量。空字符串（历史数据）等同 manual。
+const (
+	GroupMemberSourceManual = "manual"
+	GroupMemberSourceSync   = "sync"
+)
+
+// AddMember 往组里追加一个成员（不覆盖已有的，来源记为 manual）
 func (r *UserGroupRepository) AddMember(groupID uuid.UUID, userID uuid.UUID) error {
-	switch r.db.Dialector.Name() {
-	case "sqlite":
-		return r.db.Exec(
-			`INSERT OR IGNORE INTO sso_user_group_members (user_group_id, user_id) VALUES (?, ?)`,
-			groupID, userID,
-		).Error
-	default:
-		return r.db.Exec(
-			`INSERT INTO sso_user_group_members (user_group_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING`,
-			groupID, userID,
-		).Error
-	}
+	return upsertGroupMember(r.db, groupID, userID, GroupMemberSourceManual)
 }
 
 // AddMemberTx 与 AddMember 等价，但使用调用方传入的事务（tx），便于在同步事务内连同用户创建一起提交。
 func (r *UserGroupRepository) AddMemberTx(tx *gorm.DB, groupID uuid.UUID, userID uuid.UUID) error {
-	switch tx.Dialector.Name() {
-	case "sqlite":
-		return tx.Exec(
-			`INSERT OR IGNORE INTO sso_user_group_members (user_group_id, user_id) VALUES (?, ?)`,
-			groupID, userID,
-		).Error
-	default:
-		return tx.Exec(
-			`INSERT INTO sso_user_group_members (user_group_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING`,
-			groupID, userID,
-		).Error
-	}
+	return upsertGroupMember(tx, groupID, userID, GroupMemberSourceManual)
+}
+
+// AddSyncMemberTx 由目录同步写入成员关系：来源标记为 sync，用户调离部门后可由同步回收。
+// 若成员已存在且来源为 manual，保持不变（手工授权优先，同步不会把它降级）。
+func (r *UserGroupRepository) AddSyncMemberTx(tx *gorm.DB, groupID uuid.UUID, userID uuid.UUID) error {
+	return upsertGroupMember(tx, groupID, userID, GroupMemberSourceSync)
+}
+
+// upsertGroupMember 幂等写入成员关系。已存在时保留更强来源：
+// manual 优先于 sync，避免同步把管理员的显式授权覆盖成"可回收"。
+func upsertGroupMember(db *gorm.DB, groupID, userID uuid.UUID, source string) error {
+	sql := `INSERT INTO sso_user_group_members (user_group_id, user_id, source, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (user_group_id, user_id) DO UPDATE SET
+  source = CASE WHEN sso_user_group_members.source = 'manual' THEN 'manual' ELSE excluded.source END,
+  updated_at = excluded.updated_at`
+	return db.Exec(sql, groupID, userID, source, time.Now()).Error
 }
 
 func uniqUUIDs(ids []uuid.UUID) []uuid.UUID {

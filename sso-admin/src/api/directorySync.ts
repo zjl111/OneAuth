@@ -18,6 +18,16 @@ export interface DirectorySyncConfig {
   department_mappings: DepartmentMapping[];
   /** 同步导入的用户自动加入的用户组 ID 列表（默认用户组） */
   default_group_ids?: string[];
+  /** 按远端部门路径分配用户组（与默认组叠加） */
+  group_mappings?: DepartmentGroupMapping[];
+}
+
+/** 一条「远端部门路径 → 用户组」规则 */
+export interface DepartmentGroupMapping {
+  /** 远端部门路径；末尾加 * 表示该部门及其全部子部门命中，如 /FIT2CLOUD/南北区/* */
+  remote_path: string;
+  /** 命中后要加入的用户组 ID */
+  group_ids: string[];
 }
 
 export interface DepartmentMapping {
