@@ -39,6 +39,7 @@ export const authApi = {
     get<CaptchaStatusResponse>('/auth/captcha/status', { username }),
   syncSsoSession: () => post('/auth/sso-session'),
   logout: () => post('/auth/logout'),
+  activity: () => post('/auth/activity'),
   refresh: (refresh_token: string) =>
     post<{ access_token: string; refresh_token: string; expires_in: number }>('/auth/refresh', {
       refresh_token,

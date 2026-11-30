@@ -23,8 +23,6 @@ request.interceptors.request.use((config) => {
   return config;
 });
 
-let refreshing: Promise<string | null> | null = null;
-
 /** 判断当前是否在公共页（登录/找回密码等），公共页不需要跳转 */
 function isOnPublicPage(): boolean {
   return (
@@ -63,6 +61,11 @@ request.interceptors.response.use(
       return Promise.reject(error);
     }
 
+    // refresh 请求本身失败时交给 store.refresh 处理，不能再次触发 refresh 形成递归。
+    if (url?.includes('/auth/refresh')) {
+      return Promise.reject(error);
+    }
+
     if (status === 401 && !originalRequest._retry) {
       originalRequest._retry = true;
       const rt = useAuthStore.getState().refreshToken;
@@ -73,17 +76,8 @@ request.interceptors.response.use(
         return Promise.reject(error);
       }
 
-      // 有 refresh token → 尝试刷新
-      if (!refreshing) {
-        refreshing = useAuthStore
-          .getState()
-          .refresh()
-          .catch(() => null)
-          .finally(() => {
-            refreshing = null;
-          });
-      }
-      const newToken = await refreshing;
+      // 与定时刷新、页面恢复时的刷新共用 store 内同一个 in-flight promise。
+      const newToken = await useAuthStore.getState().refresh();
       if (!newToken) {
         // 刷新失败（refresh token 也过期了）→ 跳转登录
         bounceToLogin();

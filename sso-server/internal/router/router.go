@@ -62,7 +62,7 @@ func Setup(cfg *config.Config, ts *oauth.TokenService, userSvc *service.UserServ
 	corsCfg := cors.Config{
 		AllowOrigins:     cfg.CORS.AllowedOrigins,
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"},
-		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Request-ID"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Request-ID", "X-User-Action"},
 		ExposeHeaders:    []string{"X-Request-ID"},
 		AllowCredentials: cfg.CORS.AllowCredentials,
 		MaxAge:           12 * time.Hour,
@@ -179,6 +179,7 @@ func Setup(cfg *config.Config, ts *oauth.TokenService, userSvc *service.UserServ
 	authed.Use(middleware.Audit(h.Log.Repo))
 	{
 		authed.GET("/auth/profile", h.Auth.Profile)
+		authed.POST("/auth/activity", h.Auth.Activity)
 		authed.PUT("/auth/profile", h.Auth.UpdateProfile)
 		authed.POST("/auth/avatar", h.Auth.UploadAvatar)
 		authed.POST("/auth/change-password", h.Auth.ChangePassword)

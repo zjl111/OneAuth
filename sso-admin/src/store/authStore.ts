@@ -22,6 +22,7 @@ const sessionOnlyStorage = createJSONStorage(() => sessionStorage);
 // 这也能防止浏览器标签被系统挂起后恢复时 token 已过期的竞态问题。
 const REFRESH_BUFFER_SEC = 5 * 60; // 提前 5 分钟刷新
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+let refreshInFlight: Promise<string | null> | null = null;
 
 function clearRefreshTimer() {
   if (refreshTimer) {
@@ -37,7 +38,10 @@ function scheduleProactiveRefresh(accessToken: string | null) {
   const payload = decodeJwtPayload(accessToken);
   if (!payload?.exp) return;
   const now = Math.floor(Date.now() / 1000);
-  const delaySec = payload.exp - now - REFRESH_BUFFER_SEC;
+  const remainingSec = payload.exp - now;
+  // 短有效期 token 按剩余时间的 20% 提前刷新，避免固定 5 分钟缓冲导致立即刷新循环。
+  const bufferSec = Math.min(REFRESH_BUFFER_SEC, Math.max(0, Math.floor(remainingSec * 0.2)));
+  const delaySec = remainingSec - bufferSec;
   if (delaySec <= 0) {
     // 已经快到需要刷新了，立即刷
     doProactiveRefresh();
@@ -50,11 +54,7 @@ async function doProactiveRefresh() {
   const { refreshToken, refresh: doRefresh } = useAuthStore.getState();
   if (!refreshToken) return;
   try {
-    const newAT = await doRefresh();
-    if (newAT) {
-      // refresh 成功后 state 已更新，继续安排下一次
-      scheduleProactiveRefresh(newAT);
-    }
+    await doRefresh();
   } catch {
     // 刷新失败：不处理，等 401 拦截器兜底
   }
@@ -128,17 +128,28 @@ export const useAuthStore = create<AuthState>()(
         get().clear();
       },
 
-      refresh: async () => {
+      refresh: () => {
+        if (refreshInFlight) return refreshInFlight;
         const rt = get().refreshToken;
-        if (!rt) return null;
-        try {
-          const r = await authApi.refresh(rt);
-          set({ accessToken: r.access_token, refreshToken: r.refresh_token });
-          scheduleProactiveRefresh(r.access_token);
-          return r.access_token;
-        } catch (e) {
-          return null;
-        }
+        if (!rt) return Promise.resolve(null);
+
+        const request = (async (): Promise<string | null> => {
+          try {
+            const r = await authApi.refresh(rt);
+            // 用户可能在刷新途中主动退出；不能让迟到的响应恢复登录态。
+            if (get().refreshToken !== rt) return null;
+            set({ accessToken: r.access_token, refreshToken: r.refresh_token });
+            scheduleProactiveRefresh(r.access_token);
+            return r.access_token;
+          } catch {
+            return null;
+          }
+        })();
+        refreshInFlight = request;
+        void request.finally(() => {
+          if (refreshInFlight === request) refreshInFlight = null;
+        });
+        return request;
       },
 
       loadProfile: async () => {
@@ -157,6 +168,7 @@ export const useAuthStore = create<AuthState>()(
 
       clear: () => {
         clearRefreshTimer();
+        refreshInFlight = null;
         set({
           accessToken: null,
           refreshToken: null,
@@ -184,16 +196,12 @@ export const useAuthStore = create<AuthState>()(
           if (state.accessToken && isTokenExpired(state.accessToken)) {
             if (state.refreshToken) {
               // 异步尝试刷新，不阻塞 rehydrate
-              const rt = state.refreshToken;
-              authApi
-                .refresh(rt)
-                .then((r) => {
-                  useAuthStore.setState({
-                    accessToken: r.access_token,
-                    refreshToken: r.refresh_token,
-                    isAuthenticated: true,
-                  });
-                  scheduleProactiveRefresh(r.access_token);
+              useAuthStore
+                .getState()
+                .refresh()
+                .then((accessToken) => {
+                  if (!accessToken) throw new Error('session refresh failed');
+                  useAuthStore.setState({ isAuthenticated: true });
                 })
                 .catch(() => {
                   // 刷新失败：清除登录态

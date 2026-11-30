@@ -490,6 +490,11 @@ func (h *AuthHandler) Profile(c *gin.Context) {
 	})
 }
 
+// Activity 用户有实际交互时由前端节流调用；TouchActivity 中间件负责写入活跃时间。
+func (h *AuthHandler) Activity(c *gin.Context) {
+	response.OK(c, nil)
+}
+
 // UpdateProfile 当前用户自助更新昵称/邮箱/头像/职位
 func (h *AuthHandler) UpdateProfile(c *gin.Context) {
 	userID, _ := c.Get("user_id")

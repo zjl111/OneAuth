@@ -7,6 +7,7 @@ import './styles/global.css';
 import { router } from './router';
 import ThemeProvider from './components/ThemeProvider';
 import AuthMonitor from './components/AuthMonitor';
+import AuthActivityTracker from './components/AuthActivityTracker';
 import { useAuthStore } from './store/authStore';
 
 function SessionBootstrap({ children }: { children: React.ReactNode }) {
@@ -32,6 +33,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
     <ThemeProvider>
       <AntdApp>
         <SessionBootstrap>
+          <AuthActivityTracker />
           <AuthMonitor />
           <RouterProvider router={router} />
         </SessionBootstrap>
