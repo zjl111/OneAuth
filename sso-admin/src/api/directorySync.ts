@@ -24,8 +24,10 @@ export interface DirectorySyncConfig {
 
 /** 一条「远端部门路径 → 用户组」规则 */
 export interface DepartmentGroupMapping {
-  /** 远端部门路径；末尾加 * 表示该部门及其全部子部门命中，如 /FIT2CLOUD/南北区/* */
-  remote_path: string;
+  /** 远端部门路径，可多选；任一路径命中即加入 group_ids。末尾加 * 表示含全部子部门 */
+  remote_paths: string[];
+  /** 兼容历史单部门配置的冗余字段，后端会与 remote_paths 合并去重 */
+  remote_path?: string;
   /** 命中后要加入的用户组 ID */
   group_ids: string[];
 }
