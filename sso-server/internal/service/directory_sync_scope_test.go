@@ -146,6 +146,56 @@ func TestSyncFollowsDepartmentMoveOutsideSelection(t *testing.T) {
 	}
 }
 
+// 用户「主部门=上级、兼职部门含末级小组」时，应挂到最具体的末级小组，
+// 而不是停在上级部门（否则末级小组建出来却永远没人）。
+func TestSyncAssignsDeepestDepartment(t *testing.T) {
+	// 本地：公司(挂载) > 南区 > 专业服务部 > 销售七部，勾选并映射「销售七部」
+	f := newScopeFixture(t, "")
+	nq := model.Department{Name: "南区", ParentID: &f.mount}
+	f.db.Create(&nq)
+	ps := model.Department{Name: "专业服务部", ParentID: &nq.ID}
+	f.db.Create(&ps)
+	s7 := model.Department{Name: "销售七部", ParentID: &ps.ID}
+	f.db.Create(&s7)
+
+	f.cfg.StripPrefix = "FIT2CLOUD"
+	f.cfg.DepartmentMappings = []DepartmentMapping{
+		{RemotePath: "/FIT2CLOUD/南区/专业服务部/销售七部", LocalDepartmentID: s7.ID.String(), Include: true},
+	}
+
+	snap := &directorySnapshot{
+		Departments: []map[string]any{
+			{"path": "/FIT2CLOUD/南区"},
+			{"path": "/FIT2CLOUD/南区/专业服务部"},
+			{"path": "/FIT2CLOUD/南区/专业服务部/销售七部"},
+			{"path": "/FIT2CLOUD/南区/专业服务部/销售七部/销售格字季组"},
+			{"path": "/FIT2CLOUD/南区/专业服务部/销售七部/销售林达策部"},
+		},
+		Users: []map[string]any{{
+			"externalId":     "u1",
+			"userId":         "u1",
+			"userName":       "甲",
+			"departmentPath": "/FIT2CLOUD/南区/专业服务部/销售七部", // 主部门=上级
+			"departmentPaths": []any{
+				"/FIT2CLOUD/南区/专业服务部/销售七部",
+				"/FIT2CLOUD/南区/专业服务部/销售七部/销售格字季组", // 兼职=末级小组
+			},
+		}},
+	}
+	f.runSync(t, snap)
+
+	var got model.User
+	f.db.First(&got, "domain_account = ?", "u1")
+	if got.DepartmentID == nil {
+		t.Fatal("用户未分配到部门")
+	}
+	var dept model.Department
+	f.db.First(&dept, "id = ?", *got.DepartmentID)
+	if dept.Name != "销售格字季组" {
+		t.Fatalf("应挂到末级小组「销售格字季组」，实际=%q（用户堆在上级部门）", dept.Name)
+	}
+}
+
 // 远端确实已无该用户（快照为空）时：照常禁用。
 func TestSyncDisablesUserWhenRemoteEmpty(t *testing.T) {
 	f := newScopeFixture(t, "/公司/未勾选部门/子部门B")

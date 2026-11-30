@@ -227,9 +227,29 @@ func (u wecomRawUser) toMap(pathOf func(int) string) map[string]any {
 	if main == 0 && len(u.Department) > 0 {
 		main = u.Department[0]
 	}
+	// 主部门可能不在可见部门集合里（应用可见范围被裁剪、或上级部门不可见导致链条断开），
+	// 此时 pathOf 只能算出 "/"，即“无有效部门路径”。若直接用它，下游按范围过滤时会把
+	// 该用户判为“不在范围内”整体丢弃——而部门列表仍完整，于是出现
+	// “组织全建对了、但每个部门下都没有人”的现象。
+	// 兜底：主部门路径无效时，依次尝试该用户所属的其他部门，取第一个能算出有效路径的。
+	mainPath := pathOf(main)
+	if !validDepartmentPath(mainPath) {
+		for _, d := range u.Department {
+			if p := pathOf(d); validDepartmentPath(p) {
+				main = d
+				mainPath = p
+				break
+			}
+		}
+	}
 	paths := make([]string, 0, len(u.Department))
 	for _, d := range u.Department {
-		paths = append(paths, pathOf(d))
+		if p := pathOf(d); validDepartmentPath(p) {
+			paths = append(paths, p)
+		}
+	}
+	if !validDepartmentPath(mainPath) && len(paths) > 0 {
+		mainPath = paths[0]
 	}
 	return map[string]any{
 		"externalId":      u.UserID,
@@ -239,9 +259,15 @@ func (u wecomRawUser) toMap(pathOf func(int) string) map[string]any {
 		"email":           u.Email,
 		"phone":           u.Mobile,
 		"position":        u.Position,
-		"departmentPath":  pathOf(main),
+		"departmentPath":  mainPath,
 		"departmentPaths": paths,
 	}
+}
+
+// validDepartmentPath 判断部门全路径是否有效。
+// pathOf 在部门链断裂（父/主部门不可见）时会返回 "/" 或空串，这类值不能作为部门归属。
+func validDepartmentPath(p string) bool {
+	return strings.Trim(strings.TrimSpace(p), "/") != ""
 }
 
 // wecomHTTP 带 access_token 调用企业微信只读 API 并返回原始响应体。

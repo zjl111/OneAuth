@@ -1100,7 +1100,7 @@ func (s *DirectorySyncService) fetchCombinedSnapshot(cfg DirectorySyncConfig) (*
 		if err != nil {
 			return nil, err
 		}
-		return filterDirectorySnapshot(snap, roots, keepUser), nil
+		return filterDirectorySnapshot(snap, roots, cfg, keepUser), nil
 	}
 	// 手动部门匹配模式：只拉取已勾选匹配的远端部门（含其下级），
 	// 避免把整个公司的用户都拉回来，再产生大量无关的“跳过”记录。
@@ -1131,7 +1131,7 @@ func (s *DirectorySyncService) fetchCombinedSnapshot(cfg DirectorySyncConfig) (*
 		if err != nil {
 			return nil, err
 		}
-		snap = filterDirectorySnapshot(snap, roots, keepUser)
+		snap = filterDirectorySnapshot(snap, roots, cfg, keepUser)
 	}
 	return snap, nil
 }
@@ -1585,7 +1585,18 @@ func flattenDirectoryDepartments(tree []DirectoryDepartment) []map[string]any {
 	return out
 }
 
-func filterDirectorySnapshot(snap *directorySnapshot, roots []string, keepUser func(map[string]any) bool) *directorySnapshot {
+func filterDirectorySnapshot(snap *directorySnapshot, roots []string, cfg DirectorySyncConfig, keepUser func(map[string]any) bool) *directorySnapshot {
+	// 用户主部门/兼岗路径必须按配置的字段映射读取，不能硬编码 departmentPath。
+	// 否则第三方平台用下划线等其他字段名时，这里读到空串 → 用户被判为“不在范围”而丢弃，
+	// 而部门列表走 path/departmentPath 双兜底仍能建出来，最终表现为“组织建好了但用户没挂上去”。
+	primaryField := cfg.FieldMapping["department_path"]
+	if primaryField == "" {
+		primaryField = "departmentPath"
+	}
+	pathsField := cfg.FieldMapping["department_paths"]
+	if pathsField == "" {
+		pathsField = "departmentPaths"
+	}
 	cleanRoots := make([]string, 0, len(roots))
 	for _, root := range roots {
 		root = "/" + strings.Trim(strings.TrimSpace(root), "/")
@@ -1612,24 +1623,37 @@ func filterDirectorySnapshot(snap *directorySnapshot, roots []string, keepUser f
 		}
 	}
 	for _, user := range snap.Users {
-		primary := getStringAny(user, "departmentPath")
+		primary := getStringAny(user, primaryField)
+		// 用户可能兼任多个区域的部门。选择北区同步时，仅保留北区范围内的
+		// departmentPaths，避免因兼职关系顺带在 OneAuth 创建范围外的南区/总部组织。
+		allPaths := getStringListAny(user, pathsField)
+		inScopePaths := make([]string, 0, len(allPaths))
+		for _, path := range allPaths {
+			if inScope(path) {
+				inScopePaths = append(inScopePaths, path)
+			}
+		}
+		// 主部门路径可能无效（如企微 main_department 不在可见部门集合时 pathOf 返回 "/"）。
+		// 此时若直接按主部门判范围，用户会被整体丢弃；而部门列表仍是完整的，
+		// 最终表现为「组织全建对了，但每个部门下都没有人」。
+		// 兜底：主部门无效/不在范围时，用 departmentPaths 里第一个在范围内的路径作为主部门。
+		primaryInScope := inScope(primary)
+		effectivePrimary := primary
+		if !primaryInScope && len(inScopePaths) > 0 {
+			effectivePrimary = inScopePaths[0]
+			primaryInScope = true
+		}
 		// keepUser：手动映射模式下，「已同步过的用户即便调去了未勾选的部门」也保留，
 		// 其新部门在 applySnapshot 里按子树规则自动创建后再迁移，避免用户卡在旧部门上。
-		if inScope(primary) || (keepUser != nil && keepUser(user)) {
-			// 用户可能兼任多个区域的部门。选择北区同步时，仅保留北区范围内的
-			// departmentPaths，避免因兼职关系顺带在 OneAuth 创建范围外的南区/总部组织。
+		if primaryInScope || (keepUser != nil && keepUser(user)) {
 			copyUser := make(map[string]any, len(user))
 			for key, value := range user {
 				copyUser[key] = value
 			}
-			paths := getStringListAny(user, "departmentPaths")
-			inScopePaths := make([]string, 0, len(paths))
-			for _, path := range paths {
-				if inScope(path) {
-					inScopePaths = append(inScopePaths, path)
-				}
+			if effectivePrimary != primary {
+				copyUser[primaryField] = effectivePrimary
 			}
-			copyUser["departmentPaths"] = inScopePaths
+			copyUser[pathsField] = inScopePaths
 			filtered.Users = append(filtered.Users, copyUser)
 		}
 	}
@@ -2029,8 +2053,15 @@ func userGroupExistsTx(tx *gorm.DB, id uuid.UUID) (bool, error) {
 
 func (s *DirectorySyncService) resolveUserDepartment(tx *gorm.DB, cfg DirectorySyncConfig, remote map[string]any, resolver map[string]*mappingTarget, mountID *uuid.UUID, dryRun bool, summary *DirectorySyncSummary) *uuid.UUID {
 	// 企微用户可同时隶属多个部门，但在 OneAuth 只有一个主部门。
-	// department_path 是上游根据 main_department 计算的主部门路径，必须优先；
-	// department_paths 仅作为主部门缺失时的兼职/多部门兜底。
+	//
+	// 关键：不能「命中第一个可解析的路径就返回」。真实企微里常见
+	// 「主部门=上级（如销售七部）+ 兼职部门含末级小组（如销售格字季组）」，
+	// 若主部门先命中就会把用户挂到上级，末级小组永远没人（即截图里
+	// 「子部门全建出来、每个都 0 人、人都堆在上级部门」）。
+	// 因此这里汇总所有路径的候选目标，取【最具体（最深）】的那个：
+	//   - 路径越深 = 部门越末级，越贴近用户真实归属；
+	//   - 深度相同再取更长的 key。
+	// 选定后才调用一次 ensureTargetDept，避免为未选中的候选建多余部门。
 	paths := make([]string, 0)
 	primary := strings.TrimSpace(getStringAny(remote, cfg.FieldMapping["department_path"]))
 	if primary != "" {
@@ -2042,37 +2073,55 @@ func (s *DirectorySyncService) resolveUserDepartment(tx *gorm.DB, cfg DirectoryS
 			paths = append(paths, path)
 		}
 	}
+
+	var (
+		bestKey    string
+		bestTarget *mappingTarget
+		bestDepth  = -1
+	)
+	consider := func(key string, t *mappingTarget) {
+		if key == "" || t == nil {
+			return
+		}
+		depth := pathDepth(key)
+		if depth > bestDepth || (depth == bestDepth && len(key) > len(bestKey)) {
+			bestKey, bestTarget, bestDepth = key, t, depth
+		}
+	}
 	for _, p := range paths {
 		localPath := localDepartmentPath(p, cfg.StripPrefix)
 		if localPath == "" {
 			continue
 		}
-		// 精确匹配优先
+		// 精确匹配
 		if t, ok := resolver[localPath]; ok {
-			if id := s.ensureTargetDept(tx, cfg, t, dryRun, summary); id != nil {
-				return id
-			}
+			consider(localPath, t)
+			continue
 		}
-		// 手动部门匹配模式下，父部门映射覆盖其下所有子部门/小组/团队
+		// 手动部门匹配模式下，父部门映射覆盖其下所有子部门/小组/团队：
+		// 取能覆盖该路径的最长（最深）映射根作为候选。
 		if cfg.MappingMode {
-			var bestKey string
-			var bestTarget *mappingTarget
+			var hitKey string
+			var hitTarget *mappingTarget
 			for key, t := range resolver {
 				if key == "" {
 					continue
 				}
-				if key == localPath || strings.HasPrefix(localPath, key+"/") {
-					if len(key) > len(bestKey) {
-						bestKey = key
-						bestTarget = t
+				if strings.HasPrefix(localPath, key+"/") {
+					if len(key) > len(hitKey) {
+						hitKey = key
+						hitTarget = t
 					}
 				}
 			}
-			if bestTarget != nil {
-				if id := s.ensureTargetDept(tx, cfg, bestTarget, dryRun, summary); id != nil {
-					return id
-				}
+			if hitTarget != nil {
+				consider(hitKey, hitTarget)
 			}
+		}
+	}
+	if bestTarget != nil {
+		if id := s.ensureTargetDept(tx, cfg, bestTarget, dryRun, summary); id != nil {
+			return id
 		}
 	}
 	if cfg.MappingMode {
