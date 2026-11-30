@@ -357,14 +357,6 @@ export default function DirectorySyncPanel() {
     [departmentMappings],
   );
   // 「部门 → 用户组」规则里部门路径的候选：每个远端部门给两条——仅本部门、含全部子部门
-  const remotePathOptions = useMemo(
-    () =>
-      flattenRemoteDepts(remoteDepartments).flatMap((d) => [
-        { value: d.path, label: `${'　'.repeat(d.depth)}${d.name}` },
-        { value: `${d.path}/*`, label: `${'　'.repeat(d.depth)}${d.name}（含子部门）` },
-      ]),
-    [remoteDepartments],
-  );
 
   const load = async () => {
     setLoading(true);
@@ -1722,7 +1714,7 @@ export default function DirectorySyncPanel() {
       <Modal
         title="按部门分配用户组"
         open={groupRuleOpen}
-        width={860}
+        width={920}
         onCancel={() => setGroupRuleOpen(false)}
         onOk={saveGroupRules}
         okText="保存规则"
@@ -1736,8 +1728,8 @@ export default function DirectorySyncPanel() {
           message="同步时按用户「最终挂载的部门」自动加组"
           description={
             <div style={{ fontSize: 12, lineHeight: 1.7 }}>
-              路径末尾加 <b>*</b> 表示「该部门及其全部子部门」都命中，例如 <code>/FIT2CLOUD/南北区/*</code>；
-              不加 <b>*</b> 则只匹配该部门本身。多条规则可同时命中，成员取并集。<br />
+              左侧直接选择企微部门，右侧选择要加入的用户组。范围选「含子部门」表示该部门及其全部下级部门都命中，
+              选「仅本部门」则只匹配该部门本身。多条规则可同时命中，成员取并集。<br />
               默认用户组始终叠加生效。用户被调离部门后，同步写入的成员关系会自动退出该组；管理员在用户组页面手工添加的成员不会被同步移除。
             </div>
           }
@@ -1750,20 +1742,30 @@ export default function DirectorySyncPanel() {
           locale={{ emptyText: '还没有规则，点下方「新增一行」开始配置' }}
           columns={[
             {
-              title: '远端部门路径',
+              title: '企微部门',
               width: '52%',
-              render: (_, __, idx) => (
-                <AutoComplete
-                  value={groupRules[idx]?.remote_path}
-                  onChange={(v) => updateGroupRule(idx, { remote_path: v })}
-                  options={remotePathOptions}
-                  placeholder="如 /FIT2CLOUD/南北区/销售七部/*"
-                  style={{ width: '100%' }}
-                  filterOption={(input, option) =>
-                    String(option?.value || '').toLowerCase().includes(input.toLowerCase())
-                  }
-                />
-              ),
+              render: (_, __, idx) => {
+                const current = groupRules[idx]?.remote_path || '';
+                const base = current.replace(/\/\*$/, '');
+                return (
+                  <TreeSelect
+                    value={base || undefined}
+                    onChange={(v: string) => {
+                      // 保留原有的「含子部门」选择：路径换了，通配标记跟着带过去
+                      const keepSub = current.endsWith('/*');
+                      updateGroupRule(idx, { remote_path: v ? (keepSub ? `${v}/*` : v) : '' });
+                    }}
+                    treeData={deptTreeData(remoteDepartments)}
+                    placeholder={remoteDepartments.length ? '选择企微部门' : '请先点「拉取远端部门」'}
+                    disabled={remoteDepartments.length === 0}
+                    showSearch
+                    treeNodeFilterProp="title"
+                    treeDefaultExpandAll={false}
+                    allowClear
+                    style={{ width: '100%' }}
+                  />
+                );
+              },
             },
             {
               title: '加入用户组',
@@ -1780,6 +1782,31 @@ export default function DirectorySyncPanel() {
                   style={{ width: '100%' }}
                 />
               ),
+            },
+            {
+              title: '范围',
+              width: 130,
+              render: (_, __, idx) => {
+                const current = groupRules[idx]?.remote_path || '';
+                const includeSub = current.endsWith('/*');
+                const base = current.replace(/\/\*$/, '');
+                return (
+                  <Select
+                    value={includeSub ? 'sub' : 'exact'}
+                    onChange={(v) =>
+                      updateGroupRule(idx, {
+                        remote_path: base ? (v === 'sub' ? `${base}/*` : base) : '',
+                      })
+                    }
+                    disabled={!base}
+                    options={[
+                      { label: '仅本部门', value: 'exact' },
+                      { label: '含子部门', value: 'sub' },
+                    ]}
+                    style={{ width: '100%' }}
+                  />
+                );
+              },
             },
             {
               title: '',
@@ -1805,7 +1832,7 @@ export default function DirectorySyncPanel() {
         </Button>
         {remoteDepartments.length === 0 && (
           <div style={{ marginTop: 8, color: '#94a3b8', fontSize: 12 }}>
-            提示：先点「拉取远端部门」，路径下拉才会有候选；也可以直接手工输入路径。
+            提示：先点「拉取远端部门」并保存连接配置，部门下拉才会有可选内容。
           </div>
         )}
       </Modal>
