@@ -1721,6 +1721,25 @@ func (s *DirectorySyncService) findOrCreateMappedChild(tx *gorm.DB, parentID uui
 
 // overrideUsername 非空时表示用户手动编辑过用户名：仅当与「自然落库用户名」不同才覆盖，
 // 否则保持原有策略逻辑（未编辑的用户行为完全不变）。完整同步传 ""，ImportUsers 传缓冲表 username。
+// isSyncManagedUser 判断一个已存在的本地用户是否「归目录同步管」。
+//
+// 判定顺序（任一成立即视为同步纳管，允许同步修改）：
+//  1. 通过 binding 精确命中——此前由本同步源创建/纳管过，属于强依据；
+//  2. 用户来源标记为 platform——由某个目录同步源创建，允许其同步维护。
+//
+// 其余情况（user_source 为 local/空 且无 binding）一律视为「本地创建的用户」，
+// 即使 email/username 与远端账号重合，也绝不改动、不落绑定。
+// 这条守卫保证「本地创建的账号不被同步影响」这一硬约束。
+func isSyncManagedUser(user *model.User, hitBinding bool) bool {
+	if user == nil {
+		return false
+	}
+	if hitBinding {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(user.UserSource), "platform")
+}
+
 func (s *DirectorySyncService) applyRemoteUser(tx *gorm.DB, cfg DirectorySyncConfig, remote map[string]any, resolver map[string]*mappingTarget, mountID *uuid.UUID, dryRun bool, summary *DirectorySyncSummary, seen map[string]bool, overrideUsername, overrideEmail string, groupIDs []string) error {
 	externalID := getStringAny(remote, cfg.FieldMapping["external_id"])
 	if externalID == "" {
@@ -1741,9 +1760,11 @@ func (s *DirectorySyncService) applyRemoteUser(tx *gorm.DB, cfg DirectorySyncCon
 	deptID := s.resolveUserDepartment(tx, cfg, remote, resolver, mountID, dryRun, summary)
 
 	var user *model.User
+	hitBinding := false
 	if binding, err := s.getBinding(tx, cfg.PlatformType, "user", externalID); err == nil {
 		if u, err := s.getUserByID(tx, binding.LocalID); err == nil {
 			user = u
+			hitBinding = true
 		}
 	}
 	if user == nil {
@@ -1769,7 +1790,7 @@ func (s *DirectorySyncService) applyRemoteUser(tx *gorm.DB, cfg DirectorySyncCon
 			Type: "skipped", Name: nickname, Username: sourceUsername, ExternalID: externalID,
 			Reason: "远端账号已标记离职；不存在的本地账号不再创建，已存在账号将禁用",
 		})
-		if user != nil && !dryRun {
+		if user != nil && !dryRun && isSyncManagedUser(user, hitBinding) {
 			user.IsActive = false
 			user.HireStatus = "resigned"
 			user.IsLocked = true
@@ -1833,6 +1854,18 @@ func (s *DirectorySyncService) applyRemoteUser(tx *gorm.DB, cfg DirectorySyncCon
 			return err
 		}
 		return s.upsertBinding(tx, cfg.PlatformType, "user", externalID, user.ID, "")
+	}
+
+	// 本地创建的用户（user_source != platform 且无同步 binding）绝不改动：
+	// 若仅凭 email/username 兜底命中了管理员手工建的账号，说明两者只是"同名同邮"，
+	// 不应视为同一人。直接跳过——不改昵称/职位/部门/状态、不加组、不回收组、不建绑定。
+	if !isSyncManagedUser(user, hitBinding) {
+		summary.UserSkipped++
+		summary.UserDetails = append(summary.UserDetails, UserSyncDetail{
+			Type: "skipped", Name: nickname, Username: sourceUsername, ExternalID: externalID,
+			Reason: "命中的是本地创建账号（非目录同步纳管），已跳过，不做任何修改",
+		})
+		return nil
 	}
 
 	summary.UserUpdated++
@@ -2245,12 +2278,20 @@ func (s *DirectorySyncService) ensureTargetDept(tx *gorm.DB, cfg DirectorySyncCo
 	return t.createdID
 }
 
-// buildPreviewUser 生成预览树中的用户节点，并判定其将「新建」还是「更新」。
+// buildPreviewUser 生成预览树中的用户节点，并判定其将「新建」「更新」还是「跳过」。
+// 判定口径与 applyRemoteUser 保持一致：命中本地创建（非同步纳管）账号时标为 skipped，
+// 避免预览显示"将更新"而实际不动，误导管理员。
 func (s *DirectorySyncService) buildPreviewUser(tx *gorm.DB, cfg DirectorySyncConfig, remote map[string]any, externalID, email, sourceUsername string) SyncPreviewUser {
 	nick := firstNonEmpty(getStringAny(remote, cfg.FieldMapping["nickname"]), externalID)
-	user := s.findExistingUserForPreview(tx, cfg, remote, externalID, email, sourceUsername)
+	user, hitBinding := s.findExistingUserForPreview(tx, cfg, remote, externalID, email, sourceUsername)
 	status := "create"
-	if user != nil {
+	switch {
+	case user == nil:
+		status = "create"
+	case !isSyncManagedUser(user, hitBinding):
+		// 命中的是本地手工创建账号（同名同邮），同步不会改动它。
+		status = "skipped"
+	default:
 		status = "update"
 	}
 	eff := s.effectiveUsername(tx, cfg, status, user, sourceUsername, nick)
@@ -2259,24 +2300,25 @@ func (s *DirectorySyncService) buildPreviewUser(tx *gorm.DB, cfg DirectorySyncCo
 
 // findExistingUserForPreview 复刻 applyRemoteUser 的查找链（binding→domain→email→username），
 // 用于预览阶段判定用户是否已存在并拿到其当前用户名。
-func (s *DirectorySyncService) findExistingUserForPreview(tx *gorm.DB, cfg DirectorySyncConfig, remote map[string]any, externalID, email, sourceUsername string) *model.User {
+// 第二个返回值标记是否由 binding 精确命中（同步纳管），供来源守卫判断。
+func (s *DirectorySyncService) findExistingUserForPreview(tx *gorm.DB, cfg DirectorySyncConfig, remote map[string]any, externalID, email, sourceUsername string) (*model.User, bool) {
 	if binding, err := s.getBinding(tx, cfg.PlatformType, "user", externalID); err == nil {
 		if u, err := s.getUserByID(tx, binding.LocalID); err == nil {
-			return u
+			return u, true
 		}
 	}
 	if u, err := s.getUserByDomainAccount(tx, externalID); err == nil {
-		return u
+		return u, false
 	}
 	if email != "" {
 		if u, err := s.getUserByEmail(tx, email); err == nil {
-			return u
+			return u, false
 		}
 	}
 	if u, err := s.getUserByUsername(tx, strings.ToLower(sourceUsername)); err == nil {
-		return u
+		return u, false
 	}
-	return nil
+	return nil, false
 }
 
 // effectiveUsername 计算用户"将落库"的用户名，逻辑与 applyRemoteUser 完全一致：

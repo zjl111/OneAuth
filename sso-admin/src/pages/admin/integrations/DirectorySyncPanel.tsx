@@ -132,8 +132,11 @@ function toPreviewTreeData(depts: SyncPreviewDept[]): any[] {
           <span>
             <span style={{ fontWeight: 500 }}>{u.name || u.username}</span>
             {u.username ? <span style={{ color: '#94a3b8', margin: '0 6px' }}>@{u.username}</span> : null}
-            <Tag color={u.status === 'create' ? 'green' : 'blue'} style={{ marginInlineStart: 4 }}>
-              {u.status === 'create' ? '新建' : '更新'}
+            <Tag
+              color={u.status === 'create' ? 'green' : u.status === 'skipped' ? 'default' : 'blue'}
+              style={{ marginInlineStart: 4 }}
+            >
+              {u.status === 'create' ? '新建' : u.status === 'skipped' ? '跳过' : '更新'}
             </Tag>
           </span>
         ),
