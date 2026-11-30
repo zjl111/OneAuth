@@ -202,7 +202,14 @@ func (s *WeComService) fetchWeComUsersByDept(token string, depts []wecomDepartme
 				continue // 跨部门去重兜底
 			}
 			seen[u.UserID] = struct{}{}
-			users = append(users, u.toMap(pathOf))
+			// 离职/停用成员仍然保留在快照里：applyDepartedUsers 需要它来禁用已存在的本地账号，
+			// 直接在这里丢掉会让「离职后仍能登录」的漏洞更大。
+			// 但必须打上明确标记，下游（预览缓冲表、导入、建号）据此一律排除。
+			m := u.toMap(pathOf)
+			if u.isDeparted() {
+				m[remoteDepartedField] = "true"
+			}
+			users = append(users, m)
 		}
 	}
 	return users, nil
@@ -217,7 +224,30 @@ type wecomRawUser struct {
 	Position       string `json:"position"`
 	Mobile         string `json:"mobile"`
 	Email          string `json:"email"`
-	Status         int    `json:"status"` // 1=已激活 2=已禁用 4=未激活 5=退出企业（仅展示，不用于同步判定）
+	Status         int    `json:"status"` // 1=已激活 2=已禁用 4=未激活 5=退出企业
+}
+
+// 企业微信成员激活状态（官方定义，见「读取成员」接口 status 字段）。
+//
+// 关键事实（线上曾子琪案例的成因）：
+//   - 成员**主动退出**企业后，通讯录里并不立即消失，而是保留 30 天并返回 status=5；
+//     30 天后才彻底删除。管理员通过 API/后台删除则是直接物理删除、userid 查不到。
+//   - 所以「在企微后台通讯录里看不到这个人」≠「user/list 不会返回他」：
+//     退出后 30 天窗口内，部门成员列表依然会把他带回来，只有 status 能区分。
+//   - status=2（已禁用）同理：账号还在通讯录里，但已不可用。
+//
+// 这两种状态都不是「可同步的在职成员」，绝不能进入用户导入预览、更不能被建号。
+const (
+	wecomStatusActive   = 1
+	wecomStatusDisabled = 2
+	wecomStatusInactive = 4
+	wecomStatusQuit     = 5
+)
+
+// isDeparted 判断该成员是否已不可作为在职员工同步：
+// 退出企业（5）已离职；已禁用（2）账号被停用，同样不该被建号或纳入目录同步。
+func (u wecomRawUser) isDeparted() bool {
+	return u.Status == wecomStatusQuit || u.Status == wecomStatusDisabled
 }
 
 // toMap 转换为与考勤桥接一致的字段映射，以便下游字段映射/部门解析复用。

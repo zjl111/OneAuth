@@ -13,6 +13,7 @@ import {
   Progress,
   Select,
   Space,
+  Spin,
   Statistic,
   Switch,
   Table,
@@ -99,6 +100,29 @@ const remoteFieldOptions = [
   'officeCity',
 ].map((v) => ({ label: v, value: v }));
 
+// 用户组规则归一化：老配置只有单个 remote_path，统一合并进 remote_paths 数组，供多选 UI 使用。
+function normalizeGroupRules(list?: DepartmentGroupMapping[] | null): DepartmentGroupMapping[] {
+  return (list || []).map((r) => {
+    const paths: string[] = [];
+    const push = (p?: string) => {
+      const v = (p || '').trim();
+      if (v && !paths.includes(v)) paths.push(v);
+    };
+    (r.remote_paths || []).forEach(push);
+    push(r.remote_path);
+    return { remote_paths: paths, group_ids: (r.group_ids || []).filter(Boolean) } as DepartmentGroupMapping;
+  });
+}
+
+// 多选部门时，「范围」列的语义：全部含子部门 → sub；全部仅本部门 → exact；混合则不显示（保持原样）。
+function groupRuleScope(paths: string[]): 'sub' | 'exact' | 'mixed' | 'empty' {
+  if (!paths.length) return 'empty';
+  const subs = paths.filter((p) => p.endsWith('/*')).length;
+  if (subs === paths.length) return 'sub';
+  if (subs === 0) return 'exact';
+  return 'mixed';
+}
+
 function deptTreeData(list: DirectoryDepartment[]): any[] {
   return list.map((d) => ({
     title: d.name,
@@ -108,8 +132,31 @@ function deptTreeData(list: DirectoryDepartment[]): any[] {
   }));
 }
 
-function localDeptTreeData(list: Department[]): any[] {
-  return list.map((d) => ({
+// 同步范围多选标签：远端部门未拉取时 antd 会退化成显示原始 value（形如 /南区），
+// 这里统一去掉前导斜杠，并用 antd 原生类名保证样式一致。
+function scopeTagRender(props: any) {
+  const raw = typeof props.label === 'string' || typeof props.label === 'number' ? String(props.label) : '';
+  const text = raw ? raw.replace(/^\/+/, '') : props.label;
+  return (
+    <span className="ant-select-selection-item" title={raw || undefined}>
+      <span className="ant-select-selection-item-content">{text}</span>
+      {props.closable ? (
+        <span
+          className="ant-select-selection-item-remove"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => {
+            e.stopPropagation();
+            props.onClose?.();
+          }}
+        >
+          ×
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function localDeptTreeData(list: Department[]): any[] {  return list.map((d) => ({
     title: d.name,
     value: d.id,
     key: d.id,
@@ -395,7 +442,7 @@ export default function DirectorySyncPanel() {
       setLogs(syncLogs);
       setMappingMode(!!cfg.mapping_mode);
       setDepartmentMappings(cfg.department_mappings || []);
-      setGroupRules(cfg.group_mappings || []);
+      setGroupRules(normalizeGroupRules(cfg.group_mappings));
     } finally {
       setLoading(false);
     }
@@ -418,6 +465,28 @@ export default function DirectorySyncPanel() {
   };
 
   // 通用保存：校验指定字段（缺省则校验全表单），并补齐其他字段避免误清空
+  // 检测「去除远端路径前缀」是否把某个已勾选的部门整条裁掉。
+  // 病因：前缀填成业务部门（如 /南区），而该部门又被勾选为同步根时，
+  // 后端 localDepartmentPath 会把它裁成空串、整条映射被跳过 →
+  // 表现为「勾了多个部门却只同步了一个」，且界面上完全看不出原因。
+  // 这里提前拦下并解释清楚，避免用户点了保存还一头雾水。
+  const findStripPrefixConflict = (
+    stripPrefix: string | undefined,
+    mappings: DepartmentMapping[],
+    selectedPaths: string[],
+  ): string | null => {
+    const strip = String(stripPrefix || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!strip) return null;
+    const same = (p: string) => String(p || '').trim().replace(/^\/+|\/+$/g, '') === strip;
+    if (mappingMode) {
+      const hit = (mappings || []).find((m) => m?.include && same(m.remote_path));
+      if (hit) return hit.remote_path;
+      return null;
+    }
+    const hit = (selectedPaths || []).find(same);
+    return hit || null;
+  };
+
   const saveConfig = async (fields?: string[], silent = false) => {
     const values = await form.validateFields(fields);
     // 无论指定字段还是完整保存，都先合并 form.getFieldsValue(true)——
@@ -427,6 +496,19 @@ export default function DirectorySyncPanel() {
       ...(form.getFieldsValue(true) as DirectorySyncConfig),
       ...(values as DirectorySyncConfig),
     };
+    // 提前拦下「前缀吞掉已勾选部门」的自相矛盾配置，给出可操作的解释。
+    const conflict = findStripPrefixConflict(
+      allValues.strip_prefix,
+      departmentMappings,
+      allValues.selected_department_paths || [],
+    );
+    if (conflict) {
+      message.error({
+        content: `『去除远端路径前缀』填的是 ${allValues.strip_prefix}，正好等于已勾选的部门 ${conflict}，会把该部门整条裁掉（同步时一个人都不会导入）。请清空该前缀，或改填它的上级部门（如公司根部门）。`,
+        duration: 8,
+      });
+      throw new Error('strip_prefix 与同步部门冲突');
+    }
     setSaving(true);
     try {
       const payload = buildSavePayload(allValues);
@@ -463,11 +545,20 @@ export default function DirectorySyncPanel() {
 
   const saveGroupRules = async () => {
     const cleaned = groupRules
-      .map((r) => ({
-        remote_path: (r.remote_path || '').trim(),
-        group_ids: (r.group_ids || []).filter(Boolean),
-      }))
-      .filter((r) => r.remote_path !== '' && r.group_ids.length > 0);
+      .map((r) => {
+        const paths: string[] = [];
+        (r.remote_paths || []).forEach((p) => {
+          const v = (p || '').trim();
+          if (v && !paths.includes(v)) paths.push(v);
+        });
+        return {
+          // 两字段都写：后端优先 remote_paths，remote_path 仅作老版本兼容的冗余。
+          remote_paths: paths,
+          remote_path: paths[0] || '',
+          group_ids: (r.group_ids || []).filter(Boolean),
+        };
+      })
+      .filter((r) => r.remote_paths.length > 0 && r.group_ids.length > 0);
     setSavingGroupRules(true);
     try {
       const current = form.getFieldsValue(true) as DirectorySyncConfig;
@@ -476,7 +567,7 @@ export default function DirectorySyncPanel() {
       payload.department_mappings = departmentMappings;
       payload.group_mappings = cleaned;
       const saved = await directorySyncApi.saveConfig(payload);
-      setGroupRules(saved.group_mappings || []);
+      setGroupRules(normalizeGroupRules(saved.group_mappings));
       form.setFieldsValue({
         ...saved,
         api_key: '',
@@ -512,9 +603,17 @@ export default function DirectorySyncPanel() {
       const depts = await directorySyncApi.departments();
       setRemoteDepartments(depts);
       const current = form.getFieldsValue(['strip_prefix', 'selected_department_paths']) as DirectorySyncConfig;
-      if (!current.strip_prefix && depts.length === 1) {
-        // 企微通常只有一个公司根节点：默认裁掉公司名，在 OneAuth 挂载部门下直接创建北区/南区等子树。
-        form.setFieldValue('strip_prefix', depts[0].path);
+      // 企微通常只有一个公司根节点（如 /FIT2CLOUD）：默认裁掉公司名，在 OneAuth 挂载部门下
+      // 直接创建南区/一体机研发部等子树。
+      // 但绝不能把某个**被勾选为同步部门**的业务部门当成前缀——那样 localDepartmentPath
+      // 会把它裁成空串，后端整条映射被跳过，表现就是「勾了这个部门却一个人都不同步」。
+      if (!current.strip_prefix && depts.length === 1 && depts[0]?.path) {
+        const rootPath = String(depts[0].path).trim();
+        const selected = (current.selected_department_paths || []).map((p: string) => String(p).trim());
+        const isSelectedScope = selected.some((p) => p === rootPath);
+        if (!isSelectedScope) {
+          form.setFieldValue('strip_prefix', rootPath);
+        }
       }
       message.success('已拉取部门');
     } catch (e: any) {
@@ -526,10 +625,13 @@ export default function DirectorySyncPanel() {
 
   // 用户导入：一次性拉取全部待同步用户（后端按页返回，这里循环取完），仅分析不修改数据库。
   // 拉回后翻页与搜索均在本地完成，不再请求后端。
-  const loadImportPreview = async () => {
+  // 点击即弹框（弹框内展示加载态），不再让按钮转圈等待全部数据。
+  const loadImportPreview = async (keepExisting = false) => {
+    setImportOpen(true);
     setImportLoading(true);
     setImportProgress(0);
     setSelectedRowKeys([]);
+    if (!keepExisting) setImportPreview(null);
     try {
       // 静默保存当前表单配置（不弹"已保存"，避免与导入动作混淆），使预览反映最新选择
       await saveConfig(undefined, true);
@@ -575,9 +677,9 @@ export default function DirectorySyncPanel() {
       setImportPage(1);
       setImportKeyword('');
       setImportDepartment(undefined);
-      setImportOpen(true);
     } catch (e: any) {
       message.error(e?.message || '加载用户导入预览失败');
+      setImportOpen(false);
     } finally {
       setImportLoading(false);
     }
@@ -853,8 +955,8 @@ export default function DirectorySyncPanel() {
           // 同步用户仅拉取，不弹结果汇总窗（汇总留给「导入选中/导入全部」触发）
           setLogs(await directorySyncApi.logs());
           message.success('拉取完成，已刷新可导入的通讯录');
-          // 拉取后刷新弹窗里的缓冲预览，展示本次结果
-          await loadImportPreview();
+          // 拉取后刷新弹窗里的缓冲预览，展示本次结果（保留已有列表，弹框不闪）
+          await loadImportPreview(true);
         } catch (e: any) {
           message.error(e?.message || '拉取失败');
         } finally {
@@ -1207,7 +1309,7 @@ export default function DirectorySyncPanel() {
           <Form.Item
             label="邮件后缀"
             name="email_domain"
-            style={{ marginBottom: 0, width: 'calc((100% - 32px) / 2)' }}
+            style={{ marginBottom: 0, flex: '1 1 220px', maxWidth: 'calc((100% - 32px) / 2)' }}
             tooltip="配合上方邮箱策略使用，例如 oneauth.com。远端无邮箱的用户将按策略生成 本地名@该后缀 的邮箱。"
             rules={[({ getFieldValue: gfv }) => ({
               required: gfv('email_strategy') !== '' && !gfv('email_domain'),
@@ -1240,11 +1342,17 @@ export default function DirectorySyncPanel() {
         {(
           <div style={{ marginTop: 16, padding: '14px 16px', border: '1px solid #e2e8f0', borderRadius: 8, background: '#f8fafc' }}>
             <div style={{ fontWeight: 600, marginBottom: 12 }}>{mappingMode ? '手动组织映射范围' : '自动组织同步'}</div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 24px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0 24px' }}>
               <Form.Item
+                style={{ minWidth: 0, marginBottom: 0 }}
                 label="企微同步范围"
                 name="selected_department_paths"
-                tooltip="选择北区后自动包含北区的全部子部门和用户；不选表示同步应用可见范围全部组织。"
+                tooltip="可多选。选中某个部门后自动包含它的全部子部门和用户；不选表示同步应用可见范围全部组织。"
+                extra={
+                  remoteDepartments.length === 0 && selectedDepartmentPaths.length > 0
+                    ? `已保存 ${selectedDepartmentPaths.length} 个部门路径，点「拉取远端部门」后这里会显示部门名称。`
+                    : undefined
+                }
               >
                 <TreeSelect
                   treeData={deptTreeData(remoteDepartments)}
@@ -1253,12 +1361,18 @@ export default function DirectorySyncPanel() {
                   showSearch
                   treeNodeFilterProp="title"
                   allowClear
-                  placeholder={remoteDepartments.length ? '选择北区等根部门' : '请先点击拉取远端部门'}
+                  maxTagCount="responsive"
+                  maxTagPlaceholder={(omitted) => `+${omitted.length}`}
+                  tagRender={scopeTagRender}
+                  placeholder={remoteDepartments.length ? '选择部门，可多选' : '请先点击拉取远端部门'}
                   disabled={remoteDepartments.length === 0}
+                  listHeight={320}
+                  treeNodeLabelProp="title"
                   style={{ width: '100%' }}
                 />
               </Form.Item>
               <Form.Item
+                style={{ minWidth: 0 }}
                 label={mappingMode ? '手动映射默认上级组织' : 'OneAuth 挂载组织'}
                 name="mount_department_id"
                 tooltip={mappingMode
@@ -1277,9 +1391,9 @@ export default function DirectorySyncPanel() {
               <Form.Item
                 label="去除远端路径前缀"
                 name="strip_prefix"
-                tooltip="默认自动填入企微公司根路径，避免在 FIT2CLOUD 下再重复创建一层公司名。"
+                tooltip="一般填企微公司根路径（如 /FIT2CLOUD），同步时把它裁掉，避免在 OneAuth 下再重复一层公司名。注意不要填成某个具体的业务部门（如 /南区），否则该部门会被整条裁掉、一个人都同步不过来。"
               >
-                <Input placeholder="/杭州飞致云信息科技有限公司" />
+                <Input placeholder="/FIT2CLOUD" />
               </Form.Item>
             </div>
             <div style={{ color: '#64748b', fontSize: 12 }}>
@@ -1299,12 +1413,20 @@ export default function DirectorySyncPanel() {
           <Button icon={<ApartmentOutlined />} loading={loadingRemote} onClick={loadRemoteDepartments}>
             拉取远端部门
           </Button>
+          <Button
+            danger
+            icon={<PlayCircleOutlined />}
+            loading={syncing === 'run'}
+            onClick={doRun}
+          >
+            执行同步
+          </Button>
         </Space>
       </div>
 
       <Modal
         title="用户导入"
-        open={importOpen && !!importPreview}
+        open={importOpen}
         width={1040}
         footer={
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -1340,6 +1462,7 @@ export default function DirectorySyncPanel() {
               </Button>
               <Button
                 type="primary"
+                disabled={!importPreview || importLoading}
                 loading={syncing === 'import'}
                 onClick={() => doImportUsers([])}
               >
@@ -1350,6 +1473,14 @@ export default function DirectorySyncPanel() {
         }
         onCancel={() => setImportOpen(false)}
       >
+        {!importPreview && (
+          <div style={{ padding: '64px 0', textAlign: 'center' }}>
+            <Spin />
+            <div style={{ marginTop: 14, fontSize: 13, color: '#64748b' }}>
+              {importLoading ? '正在读取待导入用户…' : '暂无预览数据'}
+            </div>
+          </div>
+        )}
         {importPreview && (
           <>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 8 }}>
@@ -1699,7 +1830,7 @@ export default function DirectorySyncPanel() {
             部门匹配（{matchedCount}）
           </Button>
           <Button icon={<TeamOutlined />} onClick={() => setGroupRuleOpen(true)}>
-            用户组分配（{groupRules.filter((r) => r.remote_path && r.group_ids.length > 0).length}）
+            用户组分配（{groupRules.filter((r) => r.remote_paths?.length > 0 && r.group_ids.length > 0).length}）
           </Button>
           <Button icon={<EditOutlined />} onClick={() => setMappingOpen(true)}>
             字段映射
@@ -1707,8 +1838,8 @@ export default function DirectorySyncPanel() {
           <Button icon={<HistoryOutlined />} onClick={() => setLogsOpen(true)}>
             同步日志
           </Button>
-          <Button icon={<PlayCircleOutlined />} loading={importLoading} onClick={doPreview}>
-            {importLoading ? '查询用户中…' : '用户导入'}
+          <Button icon={<PlayCircleOutlined />} onClick={doPreview}>
+            用户导入
           </Button>
         </Space>
       </div>
@@ -1731,8 +1862,11 @@ export default function DirectorySyncPanel() {
           message="同步时按用户「最终挂载的部门」自动加组"
           description={
             <div style={{ fontSize: 12, lineHeight: 1.7 }}>
-              左侧直接选择企微部门，右侧选择要加入的用户组。范围选「含子部门」表示该部门及其全部下级部门都命中，
-              选「仅本部门」则只匹配该部门本身。多条规则可同时命中，成员取并集。<br />
+              左侧可直接选择多个企微部门，右侧选择要加入的用户组。范围选「含子部门」表示该部门及其全部下级部门都命中，
+              选「仅本部门」则只匹配该部门本身；同一行内勾了多个部门时，范围对本行所有部门统一生效。<br />
+              <b>规则就近生效：</b>同一个人若既命中“上级部门（含子部门）”又命中“更具体的下级部门”，
+              只按下级那条规则加组，不会同时进上级的组。只有当某个人没被任何下级规则覆盖时，
+              才落到上级部门（含子部门）那条规则。<br />
               默认用户组始终叠加生效。用户被调离部门后，同步写入的成员关系会自动退出该组；管理员在用户组页面手工添加的成员不会被同步移除。
             </div>
           }
@@ -1745,26 +1879,41 @@ export default function DirectorySyncPanel() {
           locale={{ emptyText: '还没有规则，点下方「新增一行」开始配置' }}
           columns={[
             {
-              title: '企微部门',
-              width: '52%',
+              title: '企微部门（可多选）',
+              width: '46%',
               render: (_, __, idx) => {
-                const current = groupRules[idx]?.remote_path || '';
-                const base = current.replace(/\/\*$/, '');
+                const paths = groupRules[idx]?.remote_paths || [];
+                // 选中值统一去 * 后给 TreeSelect，避免带通配符的路径在下拉里匹配不上节点。
+                const bases = paths.map((p) => p.replace(/\/\*$/, ''));
                 return (
                   <TreeSelect
-                    value={base || undefined}
-                    onChange={(v: string) => {
-                      // 保留原有的「含子部门」选择：路径换了，通配标记跟着带过去
-                      const keepSub = current.endsWith('/*');
-                      updateGroupRule(idx, { remote_path: v ? (keepSub ? `${v}/*` : v) : '' });
+                    multiple
+                    value={bases}
+                    onChange={(vals: string[]) => {
+                      // 保留每条路径原有的「含子部门」标记：同一部门仍选着就沿用旧后缀，
+                      // 新加的部门默认沿用本行当前的范围选择（全含子部门 / 全仅本部门）。
+                      const keepSub = new Map(
+                        paths.map((p) => [p.replace(/\/\*$/, ''), p.endsWith('/*')]),
+                      );
+                      const defaultSub = groupRuleScope(paths) === 'sub';
+                      const next = (vals || [])
+                        .map((v) => {
+                          const base = (v || '').replace(/\/\*$/, '');
+                          if (!base) return '';
+                          const sub = keepSub.has(base) ? keepSub.get(base)! : defaultSub;
+                          return sub ? `${base}/*` : base;
+                        })
+                        .filter(Boolean);
+                      updateGroupRule(idx, { remote_paths: Array.from(new Set(next)) });
                     }}
                     treeData={deptTreeData(remoteDepartments)}
-                    placeholder={remoteDepartments.length ? '选择企微部门' : '请先点「拉取远端部门」'}
+                    placeholder={remoteDepartments.length ? '选择企微部门，可多选' : '请先点「拉取远端部门」'}
                     disabled={remoteDepartments.length === 0}
                     showSearch
                     treeNodeFilterProp="title"
                     treeDefaultExpandAll={false}
                     allowClear
+                    maxTagCount="responsive"
                     style={{ width: '100%' }}
                   />
                 );
@@ -1790,18 +1939,22 @@ export default function DirectorySyncPanel() {
               title: '范围',
               width: 130,
               render: (_, __, idx) => {
-                const current = groupRules[idx]?.remote_path || '';
-                const includeSub = current.endsWith('/*');
-                const base = current.replace(/\/\*$/, '');
+                const paths = groupRules[idx]?.remote_paths || [];
+                const scope = groupRuleScope(paths);
                 return (
                   <Select
-                    value={includeSub ? 'sub' : 'exact'}
+                    // 混合状态（有的含子部门、有的仅本部门）不强行归一，显示占位，改动后统一应用到本行全部部门。
+                    value={scope === 'mixed' ? undefined : scope === 'exact' ? 'exact' : 'sub'}
+                    placeholder={scope === 'mixed' ? '按部门各自' : undefined}
                     onChange={(v) =>
                       updateGroupRule(idx, {
-                        remote_path: base ? (v === 'sub' ? `${base}/*` : base) : '',
+                        remote_paths: paths.map((p) => {
+                          const base = p.replace(/\/\*$/, '');
+                          return v === 'sub' ? `${base}/*` : base;
+                        }),
                       })
                     }
-                    disabled={!base}
+                    disabled={paths.length === 0}
                     options={[
                       { label: '仅本部门', value: 'exact' },
                       { label: '含子部门', value: 'sub' },
@@ -1829,7 +1982,7 @@ export default function DirectorySyncPanel() {
           type="dashed"
           icon={<PlusOutlined />}
           style={{ marginTop: 12, width: '100%' }}
-          onClick={() => setGroupRules((prev) => [...prev, { remote_path: '', group_ids: [] }])}
+          onClick={() => setGroupRules((prev) => [...prev, { remote_paths: [], group_ids: [] }])}
         >
           新增一行
         </Button>

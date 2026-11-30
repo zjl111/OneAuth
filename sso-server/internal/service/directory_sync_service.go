@@ -34,6 +34,25 @@ func isWeComDirectoryProvider(platformType string) bool {
 // 无需第三方平台地址与 API Key。
 const DirectoryProviderWeCom = "wecom"
 
+// wecomProviderFamily 返回与 platformType 同族的企微 provider 集合。
+//
+// 背景：早期版本默认 provider 是 wecom_attendance（企微考勤桥接），后来配置改为 wecom，
+// 历史 binding / 缓冲数据会同时挂在两种 provider 名下（线上 2026-11-30 实测：wecom 93 条
+// binding + wecom_attendance 75 条并存）。external_id 同为企微 userid 命名空间，
+// 认人、存活判定、范围豁免必须跨族识别，否则会出现：
+//   - 远端还在的人被 disableMissingUsers 误禁用（binding 查不到 → username/email 也兜不住）
+//   - applyRemoteUser 认不出已绑定用户 → 重复建号
+//   - managedUserMatcher 漏认已纳管用户 → keepAlive 豁免失效
+//
+// 非企微平台（ldap 等）不扩族，保持原语义。
+func wecomProviderFamily(platformType string) []string {
+	pt := strings.TrimSpace(platformType)
+	if !isWeComDirectoryProvider(pt) {
+		return []string{pt}
+	}
+	return []string{DirectoryProviderWeCom, DirectoryProviderWeComAttendance}
+}
+
 // defaultPasswordFallback 当配置未显式设置默认密码（security.default_password 为空）时，
 // 新建平台账号使用的兜底默认密码。固定值，避免每次同步都生成不可登录的随机密码。
 const defaultPasswordFallback = "OneAuth@2026"
@@ -106,13 +125,40 @@ type DirectorySyncConfig struct {
 }
 
 // DepartmentGroupMapping 一条「远端部门路径 → 用户组」规则。
-//   - RemotePath 末端为 "*" 表示该部门及其全部子部门命中（如 /FIT2CLOUD/南北区/*）；
+//   - RemotePaths 支持一行选择多个远端部门，任一命中即加入 GroupIDs。
+//     每个元素末端为 "*" 表示该部门及其全部子部门命中（如 /FIT2CLOUD/南北区/*）；
 //     不带 "*" 时仅该部门本身命中，子部门不自动继承，避免"给一级部门配个组就全网都进去了"。
+//   - RemotePath 是单部门的历史字段，读取时与 RemotePaths 合并去重，保证老配置继续生效。
 //   - 多条规则可同时命中，成员关系取并集。
 //   - 只有由同步维护的成员关系会被回收：用户调离后自动退出，管理员手工加进组的成员不受影响。
 type DepartmentGroupMapping struct {
-	RemotePath string   `json:"remote_path"`
-	GroupIDs   []string `json:"group_ids"`
+	RemotePaths []string `json:"remote_paths,omitempty"`
+	RemotePath  string   `json:"remote_path,omitempty"`
+	GroupIDs    []string `json:"group_ids"`
+}
+
+// effectiveRemotePaths 返回本行规则实际生效的远端部门路径：
+// 合并 RemotePaths 与历史单值 RemotePath，去空、去重，保持填写顺序。
+// 后端只认这个结果，所以无论前端写新字段还是老字段、甚至两个都写，行为都一致。
+func (m DepartmentGroupMapping) effectiveRemotePaths() []string {
+	out := make([]string, 0, len(m.RemotePaths)+1)
+	seen := make(map[string]struct{}, len(m.RemotePaths)+1)
+	add := func(raw string) {
+		p := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	for _, p := range m.RemotePaths {
+		add(p)
+	}
+	add(m.RemotePath)
+	return out
 }
 
 // DepartmentMapping 部门手动匹配：将某一个远端部门一对一映射到本地部门。
@@ -232,6 +278,11 @@ type directorySnapshot struct {
 	// 严格范围策略：不为这类用户建部门、不迁移、不列进导入预览；
 	// 仅用于让 disableMissingUsers 知道他们「远端仍然存在」，避免误判为已删号而禁用。
 	OutOfScope []string `json:"out_of_scope,omitempty"`
+	// Departed 记录「远端已标记离职（企微姓名「(已离职)」或 status=5）」的用户原始记录。
+	// 这类用户不受任何范围限制地进入快照，仅用于「禁用」，绝不建号/改属性/迁部门：
+	// 离职禁用是安全属性，若跟着范围过滤走（一旦被调进未勾选部门就整体丢弃），
+	// 已绑定企微的本地账号就能继续登录，等于漏禁。
+	Departed []map[string]any `json:"departed,omitempty"`
 }
 
 func defaultDirectoryFieldMapping() map[string]string {
@@ -330,6 +381,14 @@ func (s *DirectorySyncService) SaveConfig(in DirectorySyncConfig) error {
 	}
 	if strings.TrimSpace(in.EmailStrategy) != "" && strings.TrimSpace(in.EmailDomain) == "" {
 		return errors.New("邮箱策略已启用，请先填写邮箱域名")
+	}
+	// 保存时就拦下「前缀把某个已勾选部门根裁成空」的矛盾配置：
+	// 一旦存进去，同步阶段会静默丢弃整棵部门树（勾了却一个人都不同步），
+	// 用户很难从界面看出问题。宁可保存失败也不让它带着这个坑生效。
+	if in.MappingMode || len(in.SelectedDepartmentPaths) > 0 {
+		if err := checkStripPrefixConflict(in); err != nil {
+			return err
+		}
 	}
 	// 在写入新配置**之前**捕获旧平台类型：下面 items 会把 platform_type 覆盖为新值，
 	// 若之后再 Get 只会读到新值，无法判断是否发生了平台切换。
@@ -665,6 +724,17 @@ func (s *DirectorySyncService) storeSnapshot(snap *directorySnapshot, cfg Direct
 			if externalID == "" {
 				continue
 			}
+			// 已离职用户绝不进「用户导入」预览。
+			//
+			// 预览读的就是这张缓冲表，用户可以直接勾选导入——离职者出现在这里，等于
+			// 留了一条「离职后还能被重新建号」的口子（线上曾子琪案例就是这样）。
+			// 正常链路里 filterDirectorySnapshot 会把离职者收口到 snap.Departed，
+			// 但那条收口在「未勾选任何部门」时会提前 return，且直接调用 storeSnapshot
+			// 的入口拿到的可能仍是未分类快照，因此这里必须再判一次。
+			// 离职者只由 applySnapshot 的 applyDepartedUsers 负责「禁用已有账号」。
+			if isDepartedRemoteUser(remote, cfg) {
+				continue
+			}
 			// 同 provider 内 external_id 去重兜底：缓冲表唯一约束为 (provider, external_id)，
 			// 若快照里出现同一 external_id 两次（远端重复返回/去重遗漏），此处拦住避免 2067。
 			if _, dup := seenExt[externalID]; dup {
@@ -710,7 +780,10 @@ func (s *DirectorySyncService) storeSnapshot(snap *directorySnapshot, cfg Direct
 			})
 		}
 
-		if err := tx.Where("provider = ?", cfg.PlatformType).Delete(&model.DirectorySyncBuffer{}).Error; err != nil {
+		// 清空当前 provider 族的全部历史缓冲：缓冲表语义是「最近一次同步拉回的远端用户」，
+		// 历史 provider（如 wecom_attendance→wecom 迁移前的）残留行永远清不掉，
+		// 会干扰排查（线上 2026-11-30：35 条 8 月旧缓冲让瞿林燕看起来「仍在远端」）。
+		if err := tx.Where("provider IN ?", wecomProviderFamily(cfg.PlatformType)).Delete(&model.DirectorySyncBuffer{}).Error; err != nil {
 			return err
 		}
 		if len(rows) > 0 {
@@ -817,6 +890,17 @@ func (s *DirectorySyncService) ImportUsers(externalIDs []string, groupIDs []stri
 		if whitelist != nil && !whitelist[r.ExternalID] {
 			continue
 		}
+		// 已离职记录直接跳过，不建号、不改属性。
+		// 缓冲表里可能是修复前写入的历史行；即使有人按 external_id 显式指定，
+		// 也不能让离职者被导入成新账号。
+		if isDepartedBufferRow(r, cfg) {
+			summary.UserSkipped++
+			summary.UserDetails = append(summary.UserDetails, UserSyncDetail{
+				Type: "skipped", Name: r.Name, Username: r.Username, ExternalID: r.ExternalID,
+				Reason: "远端账号已标记离职，不导入",
+			})
+			continue
+		}
 		userSummary := &DirectorySyncSummary{}
 		err := s.db.Transaction(func(tx *gorm.DB) error {
 			var remote map[string]any
@@ -903,6 +987,12 @@ func (s *DirectorySyncService) UserImportPreview(keyword string, page, pageSize 
 
 	items := make([]UserImportPreviewItem, 0, len(rows))
 	for _, r := range rows {
+		// 读侧兜底：缓冲表里可能残留「修复前写入」的历史离职记录，
+		// 即使 storeSnapshot 已拦住新写入，这里也要把离职行藏起来，
+		// 避免在预览里继续可勾选导入。
+		if isDepartedBufferRow(r, cfg) {
+			continue
+		}
 		var groups []string
 		_ = json.Unmarshal([]byte(r.Groups), &groups)
 		items = append(items, UserImportPreviewItem{
@@ -1324,8 +1414,17 @@ func (s *DirectorySyncService) applySnapshot(tx *gorm.DB, cfg DirectorySyncConfi
 		}
 		summary.MappingPreview = s.buildPreviewTree(snap, cfg, previewUsers)
 	}
+	// 远端已离职用户（不受勾选范围限制）：只做「禁用」，永不建号/改属性/迁部门。
+	// 必须独立于 snap.Users 走一遍，否则被调进未勾选部门的离职者会被范围过滤丢掉、漏禁。
+	// 这里把「snap.Users 里已被 applyRemoteUser 禁用但未计数的离职者」与 Departed 合并去重：
+	// 生产链路上离职者已被 filterDirectorySnapshot 收口到 Departed，然而已有调用方（以及未来
+	// 调用方）可能直接传未分类的快照，合并后两种入口都能得到一致的结果与计数。
+	departed := mergeDeparted(snap.Users, snap.Departed, cfg)
+	if err := s.applyDepartedUsers(tx, cfg, departed, dryRun, summary, seenUserIDs); err != nil {
+		return err
+	}
 	if cfg.DeactivateMissing && whitelist == nil {
-		if err := s.disableMissingUsers(tx, cfg, dryRun, summary, snap.OutOfScope); err != nil {
+		if err := s.disableMissingUsers(tx, cfg, dryRun, summary, snap.OutOfScope, departedIDs(departed, cfg)); err != nil {
 			return err
 		}
 	}
@@ -1342,7 +1441,9 @@ func (s *DirectorySyncService) managedUserMatcher(db *gorm.DB, cfg DirectorySync
 		return nil, nil
 	}
 	var bindings []model.DirectorySyncBinding
-	if err := db.Where("provider = ? AND external_type = ?", cfg.PlatformType, "user").Find(&bindings).Error; err != nil {
+	// 企微 provider 族内认人：历史 binding 可能挂在旧 provider 名下，漏认会导致
+	// 被调到范围外的已纳管用户进不了 keepAlive 豁免名单，进而被误禁用。
+	if err := db.Where("provider IN ? AND external_type = ?", wecomProviderFamily(cfg.PlatformType), "user").Find(&bindings).Error; err != nil {
 		return nil, err
 	}
 	bound := make(map[string]uuid.UUID, len(bindings))
@@ -1479,6 +1580,114 @@ func flattenDirectoryDepartments(tree []DirectoryDepartment) []map[string]any {
 	return out
 }
 
+// isDepartedBufferRow 判断一条「用户导入」缓冲记录是否属于已离职用户。
+//
+// 缓冲表的 Name 是远端原始姓名，Raw 保留整条远端记录，两处都要看：
+//   - Name 含「(已离职)」（企微对已离职但未删除成员的标记）；
+//   - Raw 里的 status=5（企微「已退出企业」）。
+//
+// 用于读侧兜底：修复前写入的历史离职行可能还躺在缓冲表里，
+// 展示和导入都必须把它们滤掉，不能只靠写入时拦截。
+func isDepartedBufferRow(r model.DirectorySyncBuffer, cfg DirectorySyncConfig) bool {
+	if isDepartedName(r.Name) {
+		return true
+	}
+	if r.Raw == "" {
+		return false
+	}
+	var remote map[string]any
+	if err := json.Unmarshal([]byte(r.Raw), &remote); err != nil {
+		return false
+	}
+	return isDepartedRemoteUser(remote, cfg)
+}
+
+// remoteDepartedField 是远端快照里标记「该成员已不可作为在职员工同步」的保留字段。
+// 由各平台拉取端在构造快照时写入（企微：status=2 已禁用 / status=5 退出企业），
+// 值为字符串 "true"。下游统一用 isDepartedRemoteUser 判断，不直接读这个 key。
+const remoteDepartedField = "__departed"
+
+// isDepartedRemoteUser 判断一条远端用户记录是否已离职：
+//
+// 判定依据（任一命中即视为离职/不可同步）：
+//  1. 拉取端写入的 __departed 标记（企微 status=2 已禁用 / 5 退出企业）；
+//  2. 姓名含「(已离职)」——企微对已离职成员的命名约定；
+//  3. 企微原始 status 为 5（退出企业）或 2（已禁用）。
+//
+// 第 3 条是兜底：老版本缓冲表 Raw 里没有 __departed 标记，只能靠原始 status 识别。
+func isDepartedRemoteUser(remote map[string]any, cfg DirectorySyncConfig) bool {
+	if remote == nil {
+		return false
+	}
+	if getStringAny(remote, remoteDepartedField) == "true" {
+		return true
+	}
+	nameField := cfg.FieldMapping["nickname"]
+	if nameField == "" {
+		nameField = "userName"
+	}
+	if isDepartedName(getStringAny(remote, nameField)) {
+		return true
+	}
+	if !isWeComDirectoryProvider(cfg.PlatformType) {
+		return false
+	}
+	status := strings.TrimSpace(getStringAny(remote, "status"))
+	return status == "5" || status == "2"
+}
+
+// mergeDeparted 合并「快照用户列表中的离职者」与「已独立收口的离职者」，按 external_id 去重。
+//
+// 正常链路里离职者已被 filterDirectorySnapshot 移出 Users 并放进 Departed；但直接传入未分类
+// 快照时（例如手动模式之外的老调用方），离职者仍留在 Users 中。两者都合并进来，保证
+// 「远端已离职 → 本地禁用」在任何入口都成立，且不会重复计数（按 external_id 去重）。
+func mergeDeparted(users, departed []map[string]any, cfg DirectorySyncConfig) []map[string]any {
+	if len(users) == 0 && len(departed) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(departed))
+	out := make([]map[string]any, 0, len(departed)+2)
+	add := func(remote map[string]any) {
+		id := firstNonEmpty(
+			getStringAny(remote, cfg.FieldMapping["external_id"]),
+			getStringAny(remote, "externalId"),
+			getStringAny(remote, "userId"),
+		)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, remote)
+	}
+	for _, remote := range departed {
+		add(remote)
+	}
+	for _, remote := range users {
+		if isDepartedRemoteUser(remote, cfg) {
+			add(remote)
+		}
+	}
+	return out
+}
+
+// departedIDs 提取已离职用户记录的 external_id 列表。
+func departedIDs(departed []map[string]any, cfg DirectorySyncConfig) []string {
+	if len(departed) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(departed))
+	for _, remote := range departed {
+		if id := firstNonEmpty(
+			getStringAny(remote, cfg.FieldMapping["external_id"]),
+			getStringAny(remote, "externalId"),
+			getStringAny(remote, "userId"),
+		); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func filterDirectorySnapshot(snap *directorySnapshot, roots []string, cfg DirectorySyncConfig, keepUser func(map[string]any) bool) *directorySnapshot {
 	// 用户主部门/兼岗路径必须按配置的字段映射读取，不能硬编码 departmentPath。
 	// 否则第三方平台用下划线等其他字段名时，这里读到空串 → 用户被判为“不在范围”而丢弃，
@@ -1499,6 +1708,8 @@ func filterDirectorySnapshot(snap *directorySnapshot, roots []string, cfg Direct
 		}
 	}
 	if len(cleanRoots) == 0 {
+		// 未勾选任何部门（或非手动模式）：原有行为是「不过滤，全部当在用」，
+		// 这里保持完全一致——离职用户按普通用户处理，不额外标记禁用。
 		return snap
 	}
 	inScope := func(path string) bool {
@@ -1517,6 +1728,13 @@ func filterDirectorySnapshot(snap *directorySnapshot, roots []string, cfg Direct
 		}
 	}
 	for _, user := range snap.Users {
+		// 远端已离职（企微姓名「(已离职)」/ status=5）的用户单独收口：不受勾选范围限制，
+		// 只用于禁用已存在的账号（applySnapshot 中的 isDepartedName 分支），
+		// 不建部门、不迁移、不列进预览，因此不会破坏「严格范围」策略。
+		if isDepartedRemoteUser(user, cfg) {
+			filtered.Departed = append(filtered.Departed, user)
+			continue
+		}
 		primary := getStringAny(user, primaryField)
 		// 用户可能兼任多个区域的部门。选择北区同步时，仅保留北区范围内的
 		// departmentPaths，避免因兼职关系顺带在 OneAuth 创建范围外的南区/总部组织。
@@ -1761,7 +1979,9 @@ func (s *DirectorySyncService) applyRemoteUser(tx *gorm.DB, cfg DirectorySyncCon
 
 	var user *model.User
 	hitBinding := false
-	if binding, err := s.getBinding(tx, cfg.PlatformType, "user", externalID); err == nil {
+	// 企微 provider 族内认人：历史 binding 可能挂在旧 provider（wecom_attendance）名下，
+	// 只查当前 provider 会认不出已绑定用户，导致重复建号（线上 2026-11-30 方跃强案例）。
+	if binding, err := s.getBindingFamily(tx, cfg.PlatformType, "user", externalID); err == nil {
 		if u, err := s.getUserByID(tx, binding.LocalID); err == nil {
 			user = u
 			hitBinding = true
@@ -1783,8 +2003,9 @@ func (s *DirectorySyncService) applyRemoteUser(tx *gorm.DB, cfg DirectorySyncCon
 		}
 	}
 
-	// 企微已离职账号（姓名标记或 status=5）：不创建新账号；已存在的按删除逻辑禁用。
-	if isDepartedName(nickname) || (isWeComDirectoryProvider(cfg.PlatformType) && getStringAny(remote, "status") == "5") {
+	// 企微已离职/停用账号（姓名标记、status=5 退出企业、status=2 已禁用）：不创建新账号；已存在的按删除逻辑禁用。
+	// 统一用 isDepartedRemoteUser，与预览缓冲表、导入、storeSnapshot 的口径保持一致。
+	if isDepartedRemoteUser(remote, cfg) {
 		summary.UserSkipped++
 		summary.UserDetails = append(summary.UserDetails, UserSyncDetail{
 			Type: "skipped", Name: nickname, Username: sourceUsername, ExternalID: externalID,
@@ -1947,7 +2168,14 @@ func (s *DirectorySyncService) assignGroups(tx *gorm.DB, cfg DirectorySyncConfig
 		ids = append(ids, cfg.DefaultGroupIDs...)
 	}
 	if remote != nil {
-		ids = append(ids, s.matchGroupIDsByDepartment(cfg, remote)...)
+		for _, gid := range s.matchGroupIDsByDepartment(cfg, remote) {
+			// 调用方明确指定的组优先：显式 groupIDs 与部门规则命中同一个组时只写一次，
+			// 且来源必须是 sync，否则 reconcileUserGroups 会认为它不该在组里而删掉。
+			if containsStringFold(groupIDs, gid) {
+				continue
+			}
+			ids = append(ids, gid)
+		}
 	}
 	return s.addGroupsTx(tx, ids, userID)
 }
@@ -1983,7 +2211,9 @@ func (s *DirectorySyncService) addGroupsTx(tx *gorm.DB, ids []string, userID uui
 // 规则匹配口径（与部门挂载保持一致，都是"取最具体"）：
 //   - 候选路径 = 主部门路径 + 兼职路径中深度最大的那个（即 resolveUserDepartment 选中的同一个）；
 //   - 规则路径以 "*" 结尾表示「该部门及全部子部门命中」，否则只匹配该部门本身；
-//   - 多条规则可同时命中，结果取并集。
+//   - 命中分两级：具体规则（落点在用户所在部门或更深）全部生效取并集；
+//     父级规则（用户是通过上级部门的 "*" 覆盖进来的）只在没有任何具体规则命中时才生效。
+//     这样「选最上级部门做范围 + 按子部门细分用户组」时，不会既进子部门组又进上级组。
 func (s *DirectorySyncService) matchGroupIDsByDepartment(cfg DirectorySyncConfig, remote map[string]any) []string {
 	if len(cfg.GroupMappings) == 0 || remote == nil {
 		return nil
@@ -2024,39 +2254,96 @@ func (s *DirectorySyncService) matchGroupIDsByDepartment(cfg DirectorySyncConfig
 		return nil
 	}
 
-	out := make([]string, 0, 4)
-	seen := make(map[string]struct{}, 4)
+	// 分两级命中：先收集「具体规则」，只有当具体规则一条都没命中时，才回退到按父部门命中的规则。
+	//
+	// 典型场景：范围选的是最上级「南区」（含子部门），同时按子部门细分用户组——
+	//   南区/线上/客户成功/* → 客户成功组；南区/售前/售前/* → 售前组；南区/销售/* → 销售组。
+	// 此时若还有人配了「南区/* → 南区组」，父子规则会同时命中，用户被塞进一堆组。
+	// 因此父级规则只在「没有任何更具体的规则命中」时才生效：
+	//   - 具体规则 = 规则基准路径（去掉末尾 *）长度 >= 用户所在部门路径长度，
+	//     即规则落点就在用户所在部门或更深；
+	//   - 父级规则 = 基准路径比用户部门更浅（末尾 * 覆盖到用户），或用户部门本身就是它的子孙。
+	type groupRuleHit struct {
+		base     string // 规则基准路径（已去 strip_prefix、去末尾 *）
+		children bool   // 末尾 * 表示含子部门
+		groups   []string
+	}
+	hits := make([]groupRuleHit, 0, len(cfg.GroupMappings))
 	for _, m := range cfg.GroupMappings {
 		if len(m.GroupIDs) == 0 {
 			continue
 		}
-		// 规则与候选统一到「去掉 strip_prefix 的本地坐标」再比较，
-		// 避免用户填带前缀的远端路径、候选却已去前缀导致永不命中。
-		rule := strings.TrimSpace(strings.ReplaceAll(m.RemotePath, "\\", "/"))
-		if rule == "" {
-			continue
-		}
-		localRule := localDepartmentPath(rule, cfg.StripPrefix)
-		if localRule == "" {
-			continue
-		}
-		// 末尾 "*" = 该部门及其全部子部门命中；否则仅该部门本身命中。
-		includeChildren := strings.HasSuffix(localRule, "*")
-		base := strings.TrimRight(strings.TrimSuffix(localRule, "*"), "/")
-		matched := false
-		if includeChildren {
-			matched = local == base || strings.HasPrefix(local, base+"/")
-		} else {
-			matched = local == base
-		}
-		if !matched {
-			continue
-		}
+		groups := make([]string, 0, len(m.GroupIDs))
 		for _, gid := range m.GroupIDs {
-			gid = strings.TrimSpace(gid)
-			if gid == "" {
+			if gid = strings.TrimSpace(gid); gid != "" {
+				groups = append(groups, gid)
+			}
+		}
+		if len(groups) == 0 {
+			continue
+		}
+		// 一行规则可配多个部门：每个路径各自参与匹配与「就近生效」判定，
+		// 命中后共用同一组 GroupIDs（最终结果按组 ID 去重）。
+		for _, rule := range m.effectiveRemotePaths() {
+			// 规则与候选统一到「去掉 strip_prefix 的本地坐标」再比较，
+			// 避免用户填带前缀的远端路径、候选却已去前缀导致永不命中。
+			localRule := localDepartmentPath(rule, cfg.StripPrefix)
+			if localRule == "" {
 				continue
 			}
+			// 末尾 "*" = 该部门及其全部子部门命中；否则仅该部门本身命中。
+			includeChildren := strings.HasSuffix(localRule, "*")
+			base := strings.TrimRight(strings.TrimSuffix(localRule, "*"), "/")
+			if base == "" {
+				continue
+			}
+			matched := false
+			if includeChildren {
+				matched = local == base || strings.HasPrefix(local, base+"/")
+			} else {
+				matched = local == base
+			}
+			if !matched {
+				continue
+			}
+			hits = append(hits, groupRuleHit{base: base, children: includeChildren, groups: groups})
+		}
+	}
+
+	specific := make([]groupRuleHit, 0, len(hits))
+	fallback := make([]groupRuleHit, 0, len(hits))
+	localDepth := pathDepth(local)
+	for _, h := range hits {
+		// 规则基准路径的层级不浅于用户所在部门 → 规则直接落在用户所在的部门（或更深），属于具体规则。
+		// 否则只可能靠 "*" 从上级覆盖过来，属于父级兜底规则。
+		// 注意必须比「层数」不能比字符串长度：中文部门名是多字节，len("南区")=6 会误判。
+		if pathDepth(h.base) >= localDepth {
+			specific = append(specific, h)
+		} else {
+			fallback = append(fallback, h)
+		}
+	}
+	// 没有任何「落在本部门或更深」的具体规则时，退到父级规则——但只取最接近用户的那些
+	// （基准路径层级最大的一组）。否则「南区/*」和「南区/线上/*」会同时生效，
+	// 用户被塞进两个组。
+	if len(specific) == 0 && len(fallback) > 0 {
+		maxDepth := 0
+		for _, h := range fallback {
+			if d := pathDepth(h.base); d > maxDepth {
+				maxDepth = d
+			}
+		}
+		for _, h := range fallback {
+			if pathDepth(h.base) == maxDepth {
+				specific = append(specific, h)
+			}
+		}
+	}
+
+	out := make([]string, 0, 4)
+	seen := make(map[string]struct{}, 4)
+	for _, h := range specific {
+		for _, gid := range h.groups {
 			if _, dup := seen[gid]; dup {
 				continue
 			}
@@ -2321,6 +2608,78 @@ func (s *DirectorySyncService) findExistingUserForPreview(tx *gorm.DB, cfg Direc
 	return nil, false
 }
 
+// applyDepartedUsers 处理「远端已离职」的用户（企微姓名「(已离职)」/ status=5）。
+//
+// 目的只有一件事：把「已经和这个企微账号对上号的本地账号」禁用掉，防止离职后还能登录。
+// 因此这里刻意不碰任何其他东西——
+//   - 不创建用户（离职者不允许新建账号）；
+//   - 不改昵称/职位/部门/用户组（部门归属交给管理员，本次"暂时不动"）；
+//   - 只对「binding 命中 / 平台来源账号命中」的用户动手，宁可漏禁也不误禁。
+//
+// 认人口径（比 applyRemoteUser 更严：没有创建兜底，且会先判来源）：
+//  1. binding（provider + external_id）精确命中 —— 关联企微号的唯一凭据，本地手工建的也认；
+//  2. 否则必须 user_source=platform（同步纳管的账号），再走 domain_account/email/username。
+//
+// 关键约束：同名同邮不算离职证据。本地创建的账号仅凭 username/email 恰好与远端离职账号
+// 重合、又没有 binding 时，一律不禁用（与「目录同步绝不改动本地创建用户」的守卫一致）。
+func (s *DirectorySyncService) applyDepartedUsers(tx *gorm.DB, cfg DirectorySyncConfig, departed []map[string]any, dryRun bool, summary *DirectorySyncSummary, seen map[string]bool) error {
+	if len(departed) == 0 || summary == nil {
+		return nil
+	}
+	nameField := cfg.FieldMapping["nickname"]
+	if nameField == "" {
+		nameField = "userName"
+	}
+	for _, remote := range departed {
+		externalID := firstNonEmpty(
+			getStringAny(remote, cfg.FieldMapping["external_id"]),
+			getStringAny(remote, "externalId"),
+			getStringAny(remote, "userId"),
+		)
+		if externalID == "" {
+			continue
+		}
+		// 标记为「本轮已处理」，供 disableMissingUsers 判定远端在册，不再做删除归因。
+		if seen != nil {
+			seen[externalID] = true
+		}
+		nickname := firstNonEmpty(getStringAny(remote, nameField), externalID)
+		sourceUsername := firstNonEmpty(getStringAny(remote, cfg.FieldMapping["username"]), externalID)
+		email := strings.TrimSpace(getStringAny(remote, cfg.FieldMapping["email"]))
+
+		user, hitBinding := s.findExistingUserForPreview(tx, cfg, remote, externalID, email, sourceUsername)
+		// 没对上任何本地账号：不建号（离职者不该产生新账号）。
+		if user == nil {
+			continue
+		}
+		if !hitBinding && !strings.EqualFold(strings.TrimSpace(user.UserSource), "platform") {
+			// 本地创建的用户，仅因同名/同邮被扫到：不当作离职证据。
+			continue
+		}
+		// 已是离职禁用态：不重复计数、不重复写库。
+		if !user.IsActive && user.HireStatus == "resigned" {
+			continue
+		}
+		summary.UserDisabled++
+		summary.UserDetails = append(summary.UserDetails, UserSyncDetail{
+			Type: "disabled", Name: user.Nickname, Username: user.Username, ExternalID: externalID,
+			Reason: "远端账号已标记离职，自动禁用（部门、职位等信息保持不变）",
+		})
+		if dryRun {
+			continue
+		}
+		// 只动这三个字段：禁用 + 离职标记 + 锁定原因，其余（部门/组/职位/昵称）一律不改。
+		user.IsActive = false
+		user.HireStatus = "resigned"
+		user.IsLocked = true
+		user.LockReason = "source_missing"
+		if err := tx.Save(user).Error; err != nil {
+			return fmt.Errorf("禁用已离职用户 %s 失败: %w", nickname, err)
+		}
+	}
+	return nil
+}
+
 // effectiveUsername 计算用户"将落库"的用户名，逻辑与 applyRemoteUser 完全一致：
 // 新建 → 按策略生成（含去重序号）；已存在 → 仅在需要规范化时重新生成，否则保持（兜底 ToLower）。
 func (s *DirectorySyncService) effectiveUsername(tx *gorm.DB, cfg DirectorySyncConfig, status string, user *model.User, sourceUsername, nickname string) string {
@@ -2442,7 +2801,9 @@ func (s *DirectorySyncService) buildPreviewTree(snap *directorySnapshot, cfg Dir
 // （如历史数据遗漏绑定）也能被正确识别；本地创建的账号不参与，保持原有状态不变。
 // keepAlive 是「已纳管但被调到勾选范围之外」的用户 external_id。这类用户本轮快照里
 // 被严格范围策略排除，但远端仍然存在——不能当成已删号禁用，因此豁免。
-func (s *DirectorySyncService) disableMissingUsers(tx *gorm.DB, cfg DirectorySyncConfig, dryRun bool, summary *DirectorySyncSummary, keepAlive []string) error {
+// departedExtIDs 是「本轮远端已标记离职」的用户 external_id，同样视为远端在册（禁用由
+// applyDepartedUsers 负责，这里只避免用错归因重复处理）。
+func (s *DirectorySyncService) disableMissingUsers(tx *gorm.DB, cfg DirectorySyncConfig, dryRun bool, summary *DirectorySyncSummary, keepAlive, departedExtIDs []string) error {
 	// 远端“仍存在”的标识集合：缓冲表 = 最近一次同步拉回的全部远端用户
 	extIDs := make(map[string]bool)
 	usernames := make(map[string]bool)
@@ -2470,6 +2831,14 @@ func (s *DirectorySyncService) disableMissingUsers(tx *gorm.DB, cfg DirectorySyn
 			keep[id] = true
 		}
 	}
+	// 本轮快照里已离职员（不受范围限制单独收口）的 external_id：同样视为「远端仍在册」。
+	// 它们不进缓冲表（不建号/不迁移），若不在此豁免，会被后面的 username/email 兜底
+	// 误判成「远端已删号」——虽然结果也是禁用，但归因会写错，排查时容易误判。
+	for _, id := range departedExtIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			keep[id] = true
+		}
+	}
 
 	// 遍历所有「平台来源」的用户（而非仅遍历 binding）
 	var users []model.User
@@ -2482,13 +2851,20 @@ func (s *DirectorySyncService) disableMissingUsers(tx *gorm.DB, cfg DirectorySyn
 		if !u.IsActive && u.HireStatus == "resigned" {
 			continue
 		}
-		// 判定远端是否仍存在：优先 external_id（经由 binding）；
+		// 判定远端是否仍存在：优先 external_id（经由 binding）；binding 不限 provider
+		// （历史 wecom_attendance→wecom 分裂，external_id 同为企微 userid 命名空间），
+		// 以缓冲表（严格按当前 provider）的 extIDs 为准，防止「人还在远端却被误禁用」。
 		// 无 binding 或未命中则退用 username/email 匹配远端缓冲。
 		// 范围外已纳管用户（binding 命中 keepAlive）视作仍存在。
 		remoteExists := false
-		var binding model.DirectorySyncBinding
-		if err := tx.Where("provider = ? AND external_type = ? AND local_id = ?", cfg.PlatformType, "user", u.ID).First(&binding).Error; err == nil && binding.ExternalID != "" {
-			remoteExists = extIDs[binding.ExternalID] || keep[binding.ExternalID]
+		var bindings []model.DirectorySyncBinding
+		if err := tx.Where("external_type = ? AND local_id = ?", "user", u.ID).Find(&bindings).Error; err == nil {
+			for _, b := range bindings {
+				if b.ExternalID != "" && (extIDs[b.ExternalID] || keep[b.ExternalID]) {
+					remoteExists = true
+					break
+				}
+			}
 		}
 		if !remoteExists && u.DomainAccount != "" {
 			remoteExists = keep[u.DomainAccount]
@@ -2613,6 +2989,16 @@ func collectRemoteDepartmentPaths(snap *directorySnapshot, cfg DirectorySyncConf
 func (s *DirectorySyncService) getBinding(tx *gorm.DB, provider, externalType, externalID string) (*model.DirectorySyncBinding, error) {
 	var binding model.DirectorySyncBinding
 	err := tx.Where("provider = ? AND external_type = ? AND external_id = ?", provider, externalType, externalID).First(&binding).Error
+	return &binding, err
+}
+
+// getBindingFamily 在企微 provider 族（wecom / wecom_attendance）内查找 binding，
+// 兼容「早期默认 wecom_attendance、后来改为 wecom」的历史数据分裂。
+// 只用于认人/读取；写入仍统一走当前 provider（getBinding + upsertBinding）。
+func (s *DirectorySyncService) getBindingFamily(tx *gorm.DB, platformType, externalType, externalID string) (*model.DirectorySyncBinding, error) {
+	var binding model.DirectorySyncBinding
+	err := tx.Where("provider IN ? AND external_type = ? AND external_id = ?",
+		wecomProviderFamily(platformType), externalType, externalID).First(&binding).Error
 	return &binding, err
 }
 
@@ -3127,6 +3513,44 @@ func (s *DirectorySyncService) resolveAssignEmail(tx *gorm.DB, cfg DirectorySync
 	return &cand
 }
 
+// checkStripPrefixConflict 校验「去除远端路径前缀」没有把某个已勾选的部门根整条裁掉。
+//
+// 病因（线上真实故障）：strip_prefix 配成某个业务部门（如「南区」），而该部门又被勾选为
+// 同步根（remote_path=/南区）时，localDepartmentPath("/南区","南区") 返回空串，
+// buildMappingResolver 里 `if key == "" { continue }` 会静默跳过这条映射——
+// 于是这棵部门树在同步时被整体丢弃：部门一个都不建、用户一个都不导入，
+// 而其他部门（如 /一体机研发部）正常，现象酷似「多选只生效了一个」。
+// 这类配置矛盾必须在动手前拦下，不能让它静默产生「勾了却不同步」的错误结果。
+func checkStripPrefixConflict(cfg DirectorySyncConfig) error {
+	prefix := trimSlashes(cfg.StripPrefix)
+	if prefix == "" {
+		return nil
+	}
+	if cfg.MappingMode {
+		for _, m := range cfg.DepartmentMappings {
+			if !m.Include || trimSlashes(m.RemotePath) == "" {
+				continue
+			}
+			if trimSlashes(m.RemotePath) == prefix {
+				return fmt.Errorf(
+					"『去除远端路径前缀』填的是 %q，恰好等于已勾选部门 %q 本身，会把该部门整条裁掉（同步时一个人都不会导入）。请清空该前缀，或改填它的上级（例如公司根部门）",
+					prefix, m.RemotePath,
+				)
+			}
+		}
+		return nil
+	}
+	for _, path := range cfg.SelectedDepartmentPaths {
+		if trimSlashes(path) == prefix {
+			return fmt.Errorf(
+				"『去除远端路径前缀』填的是 %q，恰好等于已勾选的同步部门 %q 本身，会把该部门整条裁掉（同步时一个人都不会导入）。请清空该前缀，或改填它的上级（例如公司根部门）",
+				prefix, path,
+			)
+		}
+	}
+	return nil
+}
+
 func validateDirectoryConfig(cfg DirectorySyncConfig, requireDepartments bool) error {
 	switch cfg.PlatformType {
 	case DirectoryProviderWeComAttendance:
@@ -3156,6 +3580,9 @@ func validateDirectoryConfig(cfg DirectorySyncConfig, requireDepartments bool) e
 			}
 		} else if len(cfg.SelectedDepartmentPaths) == 0 {
 			return errors.New("请至少选择一个同步部门")
+		}
+		if err := checkStripPrefixConflict(cfg); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -3235,6 +3662,20 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// containsStringFold 判断列表中是否已有该值（忽略大小写与首尾空白，UUID 大小写不敏感）。
+func containsStringFold(list []string, want string) bool {
+	want = strings.TrimSpace(want)
+	if want == "" {
+		return false
+	}
+	for _, v := range list {
+		if strings.EqualFold(strings.TrimSpace(v), want) {
+			return true
+		}
+	}
+	return false
 }
 
 func getStringAny(item map[string]any, path string) string {

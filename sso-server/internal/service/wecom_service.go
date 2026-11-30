@@ -21,14 +21,14 @@ import (
 
 // WeComService 企业微信扫码 / 内置浏览器登录。
 // 流程参考 https://developer.work.weixin.qq.com/document/path/91335：
-//   1. 用户跳到 https://login.work.weixin.qq.com/wwlogin/sso/login?login_type=CorpApp&appid=...&agentid=...&redirect_uri=...&state=...
-//   2. 企微回调到 redirect_uri?code=xxx&state=...
-//   3. 后端拿 corp_secret 换 access_token（缓存 7200 秒）
-//   4. access_token + code 调用 /cgi-bin/auth/getuserinfo 拿到 userid
-//   5. 用 userid 找 / 建本地用户，签发 SSO Cookie + JWT
+//  1. 用户跳到 https://login.work.weixin.qq.com/wwlogin/sso/login?login_type=CorpApp&appid=...&agentid=...&redirect_uri=...&state=...
+//  2. 企微回调到 redirect_uri?code=xxx&state=...
+//  3. 后端拿 corp_secret 换 access_token（缓存 7200 秒）
+//  4. access_token + code 调用 /cgi-bin/auth/getuserinfo 拿到 userid
+//  5. 用 userid 找 / 建本地用户，签发 SSO Cookie + JWT
 type WeComService struct {
-	cfg      *repository.ConfigRepository
-	userRepo *repository.UserRepository
+	cfg       *repository.ConfigRepository
+	userRepo  *repository.UserRepository
 	groupRepo *repository.UserGroupRepository
 
 	mu          sync.Mutex
@@ -205,8 +205,8 @@ func (s *WeComService) Verify(corpID, secret string) error {
 
 // ResolveCode 用回调里的 code 拿到企业微信 userid
 // 对齐 Cordys OAuthUserService.getWeComUser：
-//   1. getuserinfo 拿到 userid / openid / user_ticket；
-//   2. 有 user_ticket 时调 getuserdetail（POST，敏感字段需授权），否则用 user/get。
+//  1. getuserinfo 拿到 userid / openid / user_ticket；
+//  2. 有 user_ticket 时调 getuserdetail（POST，敏感字段需授权），否则用 user/get。
 func (s *WeComService) ResolveCode(code string) (userid string, userTicket string, err error) {
 	token, err := s.getAccessToken()
 	if err != nil {
@@ -247,7 +247,7 @@ type wecomUserDetail struct {
 	Name           string `json:"name"`
 	Email          string `json:"email"`
 	Mobile         string `json:"mobile"`
-	BizMail        string `json:"biz_mail"` // 企业邮箱（getuserdetail 授权后才返回），优先于 email
+	BizMail        string `json:"biz_mail"`        // 企业邮箱（getuserdetail 授权后才返回），优先于 email
 	Department     []int  `json:"department"`      // 所属企微部门 ID 列表（数字）
 	MainDepartment int    `json:"main_department"` // 主部门企微部门 ID（数字）
 }
@@ -270,7 +270,7 @@ func (s *WeComService) fetchUserDetail(userid, userTicket string) *wecomUserDeta
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(resp.Body)
 			var d struct {
-				Errcode int `json:"errcode"`
+				Errcode int    `json:"errcode"`
 				Errmsg  string `json:"errmsg"`
 				wecomUserDetail
 			}
@@ -328,6 +328,7 @@ func (s *WeComService) findBindingProvider() string {
 //  2. domain_account == userid（历史兜底）
 //  3. email 匹配
 //  4. 自动建号（建号后回写 binding + domain_account，闭环）
+//
 // userTicket 用于走 getuserdetail 拿敏感字段（bizMail 等），可为空。
 func (s *WeComService) FindOrCreateUser(userid, userTicket string) (*model.User, error) {
 	c := s.loadConfig()
@@ -336,11 +337,12 @@ func (s *WeComService) FindOrCreateUser(userid, userTicket string) (*model.User,
 	// 失败（如接口不可用）时 detail 为 nil，部门补全会被安全跳过，不影响登录主流程。
 	detail := s.fetchUserDetail(userid, userTicket)
 
-	// 1. binding 表（权威）：userid → 本地用户
+	// 1. binding 表（权威）：userid → 本地用户。
+	//    企微 provider 族内查找：历史 binding 可能挂在旧 provider（wecom_attendance）名下。
 	provider := s.findBindingProvider()
 	var binding model.DirectorySyncBinding
 	if err := s.userRepo.DB().
-		Where("provider = ? AND external_type = ? AND external_id = ?", provider, "user", userid).
+		Where("provider IN ? AND external_type = ? AND external_id = ?", wecomProviderFamily(provider), "user", userid).
 		First(&binding).Error; err == nil {
 		if u, err := s.userRepo.GetByID(binding.LocalID); err == nil && u != nil {
 			if isWeComDeparted(detail) {

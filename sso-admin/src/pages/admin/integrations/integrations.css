@@ -74,6 +74,62 @@
   line-height: 34px !important;
 }
 
+/* ---- 多选控件（树选择 / 多选下拉）----
+   上面几条 34px 行高规则是为单选写的，套到多选上会把标签压扁、文字发灰看不清。
+   这里对多选状态整体放行：高度随内容自适应、标签回归 antd 默认胶囊样式。 */
+.integrations-page .ant-select-multiple .ant-select-selector {
+  height: auto !important;
+  min-height: 36px !important;
+  padding: 3px 8px !important;
+  font-size: 14px;
+}
+
+.integrations-page .ant-select-multiple .ant-select-selection-item,
+.integrations-page .ant-select-multiple .ant-select-selection-overflow-item .ant-select-selection-item {
+  height: 24px !important;
+  max-width: 100%;
+  overflow: hidden;
+  line-height: 22px !important;
+  margin-inline-end: 4px;
+  padding-inline: 8px;
+  font-size: 13px !important;
+  font-weight: 400 !important;
+  color: #1d2c5b !important;
+  background: #eef2fb !important;
+  border: 1px solid #d6e0f5 !important;
+  border-radius: 4px !important;
+}
+
+.integrations-page .ant-select-multiple .ant-select-selection-item-remove {
+  color: #6b7a99 !important;
+  font-size: 11px;
+}
+
+.integrations-page .ant-select-multiple .ant-select-selection-item-remove:hover {
+  color: #b42318 !important;
+}
+
+.integrations-page .ant-select-multiple .ant-select-selection-overflow {
+  align-items: center;
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+
+.integrations-page .ant-select-multiple .ant-select-selection-overflow-item {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.integrations-page .ant-select-multiple .ant-select-selection-item-content {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.integrations-page .ant-select-multiple .ant-select-selection-search-input {
+  height: 24px !important;
+}
+
 .integration-actions {
   display: flex;
   justify-content: flex-end;
