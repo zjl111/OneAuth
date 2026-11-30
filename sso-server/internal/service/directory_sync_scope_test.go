@@ -107,8 +107,9 @@ func (f *scopeFixture) runSync(t *testing.T, snap *directorySnapshot) *Directory
 	return summary
 }
 
-// 已纳管用户的远端部门被调到未勾选范围时：跟随迁移到新部门，且不被误禁用。
-func TestSyncFollowsDepartmentMoveOutsideSelection(t *testing.T) {
+// 已纳管用户的远端部门被调到未勾选范围时：严格范围——不建范围外部门、不迁移，
+// 用户留在原部门；且不能被误禁用（因 keepAlive 豁免）。
+func TestSyncStrictScopeDoesNotCreateOutOfScopeDepartment(t *testing.T) {
 	f := newScopeFixture(t, "/公司/未勾选部门/子部门B")
 	snap := &directorySnapshot{
 		Departments: []map[string]any{
@@ -118,31 +119,49 @@ func TestSyncFollowsDepartmentMoveOutsideSelection(t *testing.T) {
 		},
 		Users: []map[string]any{f.remote},
 	}
-	summary := f.runSync(t, snap)
+	// 走真实链路：先按范围过滤（含 keepUser 路由到 OutOfScope）
+	keepUser, err := f.svc.managedUserMatcher(f.db, f.cfg)
+	if err != nil {
+		t.Fatalf("managedUserMatcher: %v", err)
+	}
+	roots := mappingRoots(f.cfg)
+	filtered := filterDirectorySnapshot(snap, roots, f.cfg, keepUser)
+	if len(filtered.Users) != 0 {
+		t.Fatalf("范围外用户不应进入快照用户列表，实际 %d 个", len(filtered.Users))
+	}
+	if len(filtered.OutOfScope) != 1 || filtered.OutOfScope[0] != "u1" {
+		t.Fatalf("OutOfScope 应为 [u1]，实际 %v", filtered.OutOfScope)
+	}
+	if len(filtered.Departments) != 1 || filtered.Departments[0]["path"] != "/公司/已勾选部门" {
+		t.Fatalf("范围外部门应被过滤掉，实际 %v", filtered.Departments)
+	}
+
+	summary := f.runSync(t, filtered)
 
 	var got model.User
 	f.db.First(&got, "id = ?", f.userID)
 	if !got.IsActive {
-		t.Fatalf("用户被误禁用（应保持启用）")
+		t.Fatalf("用户被误禁用（应保持启用，只是留在原部门）")
 	}
 	if got.DepartmentID == nil {
 		t.Fatal("部门被清空")
 	}
 	var dept model.Department
 	f.db.First(&dept, "id = ?", *got.DepartmentID)
-	if dept.Name != "子部门B" {
-		t.Fatalf("部门未跟随迁移，实际=%q", dept.Name)
+	if dept.Name != "子部门A" {
+		t.Fatalf("用户应留在原部门「子部门A」，实际=%q（不应被迁往范围外部门）", dept.Name)
 	}
-	if dept.ParentID == nil {
-		t.Fatal("新部门缺少父级")
-	}
-	var parent model.Department
-	f.db.First(&parent, "id = ?", *dept.ParentID)
-	if parent.Name != "未勾选部门" {
-		t.Fatalf("父部门应为「未勾选部门」，实际=%q", parent.Name)
+	// 不能出现范围外部门
+	var cnt int64
+	f.db.Model(&model.Department{}).Where("name in ?", []string{"未勾选部门", "子部门B"}).Count(&cnt)
+	if cnt != 0 {
+		t.Fatalf("不应创建范围外部门，实际创建 %d 个", cnt)
 	}
 	if summary.UserDisabled != 0 {
 		t.Fatalf("不应禁用任何用户，实际禁用 %d", summary.UserDisabled)
+	}
+	if summary.DepartmentCreated != 0 {
+		t.Fatalf("不应新建部门，实际 %d", summary.DepartmentCreated)
 	}
 }
 

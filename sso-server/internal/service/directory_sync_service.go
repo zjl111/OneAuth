@@ -215,6 +215,10 @@ type UserImportPreview struct {
 type directorySnapshot struct {
 	Departments []map[string]any `json:"departments"`
 	Users       []map[string]any `json:"users"`
+	// OutOfScope 记录「已纳管、但本次远端主部门已不在勾选范围」的用户 external_id。
+	// 严格范围策略：不为这类用户建部门、不迁移、不列进导入预览；
+	// 仅用于让 disableMissingUsers 知道他们「远端仍然存在」，避免误判为已删号而禁用。
+	OutOfScope []string `json:"out_of_scope,omitempty"`
 }
 
 func defaultDirectoryFieldMapping() map[string]string {
@@ -635,12 +639,6 @@ func (s *DirectorySyncService) storeSnapshot(snap *directorySnapshot, cfg Direct
 
 		rows := make([]model.DirectorySyncBuffer, 0, len(snap.Users))
 		seenExt := make(map[string]struct{})
-		// 已纳管用户即便部门被调到勾选范围外，也要留在缓冲表里：
-		// 否则 buffer 里"消失"会被 disableMissingUsers 误判为远端已删而禁用账号。
-		managedUsers, err := s.managedUserMatcher(tx, cfg)
-		if err != nil {
-			return err
-		}
 		for _, remote := range snap.Users {
 			externalID := getStringAny(remote, cfg.FieldMapping["external_id"])
 			if externalID == "" {
@@ -655,16 +653,9 @@ func (s *DirectorySyncService) storeSnapshot(snap *directorySnapshot, cfg Direct
 				continue
 			}
 			seenExt[externalID] = struct{}{}
-			// 仅保留处于同步范围内（能解析到本地部门）的用户
+			// 严格范围：解析不到本地部门的用户（含已纳管但被调出勾选范围的）一律不进缓冲表，
+			// 既不建部门也不迁移；其存活判定由 applySnapshot 的 keepAlive 兜底。
 			deptID := s.resolveUserDepartment(tx, cfg, remote, deptResolver, mountID, true, nil)
-			if deptID == nil && managedUsers != nil && managedUsers(remote) {
-				var followErr error
-				deptResolver, followErr = s.ensureFollowedDepartmentSubtrees(tx, cfg, remote, deptResolver, mountID, false)
-				if followErr != nil {
-					return followErr
-				}
-				deptID = s.resolveUserDepartment(tx, cfg, remote, deptResolver, mountID, true, nil)
-			}
 			if deptID == nil {
 				continue
 			}
@@ -1270,12 +1261,6 @@ func (s *DirectorySyncService) applySnapshot(tx *gorm.DB, cfg DirectorySyncConfi
 
 	seenUserIDs := make(map[string]bool)
 	previewUsers := make(map[string][]SyncPreviewUser)
-	// managedUsers：已由本同步源纳管（存在 user binding）的用户。这类用户即便被调到
-	// 未勾选的部门，也要继续跟随迁移，不能当成「不在同步范围」直接跳过。
-	managedUsers, err := s.managedUserMatcher(tx, cfg)
-	if err != nil {
-		return err
-	}
 	for _, remote := range snap.Users {
 		// 部分导入：白名单之外、未被勾选的用户直接跳过，不参与落库与结果树
 		if wlExt := firstNonEmpty(getStringAny(remote, cfg.FieldMapping["external_id"]), getStringAny(remote, "externalId"), getStringAny(remote, "userId")); wlExt != "" && whitelist != nil && !whitelist[wlExt] {
@@ -1283,18 +1268,9 @@ func (s *DirectorySyncService) applySnapshot(tx *gorm.DB, cfg DirectorySyncConfi
 		}
 		if cfg.MappingMode {
 			deptID := s.resolveUserDepartment(tx, cfg, remote, deptResolver, mountID, dryRun, summary)
-			if deptID == nil && managedUsers != nil && managedUsers(remote) {
-				// 未匹配到部门 + 已纳管用户：说明其部门被调到了勾选范围之外。
-				// 按「跟随用户」策略在新部门位置补齐子树，再重新解析并迁移。
-				var followErr error
-				deptResolver, followErr = s.ensureFollowedDepartmentSubtrees(tx, cfg, remote, deptResolver, mountID, dryRun)
-				if followErr != nil {
-					return followErr
-				}
-				deptID = s.resolveUserDepartment(tx, cfg, remote, deptResolver, mountID, dryRun, summary)
-			}
 			if deptID == nil {
-				// 手动匹配模式：未勾选部门下的「未纳管」用户完全忽略——不同步、不计入跳过、不列出。
+				// 严格范围：未勾选部门下的用户（含已纳管但被调出范围的）完全忽略——
+				// 不建部门、不迁移、不列出；其存活判定由 disableMissingUsers 的 keepAlive 兜底。
 				continue
 			}
 			// 记录到预览树：按用户真实远端部门归类（便于树形展示「选中部门下的全部用户」）
@@ -1331,7 +1307,7 @@ func (s *DirectorySyncService) applySnapshot(tx *gorm.DB, cfg DirectorySyncConfi
 		summary.MappingPreview = s.buildPreviewTree(snap, cfg, previewUsers)
 	}
 	if cfg.DeactivateMissing && whitelist == nil {
-		if err := s.disableMissingUsers(tx, cfg, dryRun, summary); err != nil {
+		if err := s.disableMissingUsers(tx, cfg, dryRun, summary, snap.OutOfScope); err != nil {
 			return err
 		}
 	}
@@ -1388,108 +1364,8 @@ func (s *DirectorySyncService) managedUserMatcher(db *gorm.DB, cfg DirectorySync
 	}, nil
 }
 
-// ensureFollowedDepartmentSubtrees 为「已纳管但部门被调到勾选范围外」的用户补齐本地部门子树。
-// 规则与 ensureMappedDepartmentSubtrees 的子树逻辑一致：以最长命中的已映射根为挂载点，
-// 逐级按名称 find-or-create，因此远端改名/新增层级时会自然生成新部门，而不是把用户丢回旧部门。
-// 注意：resolver 是写时复制——返回新 map，调用方必须使用返回值。
-// 返回扩充后的 resolver（调用后用原路径重新解析即可命中新建的部门）。
-func (s *DirectorySyncService) ensureFollowedDepartmentSubtrees(tx *gorm.DB, cfg DirectorySyncConfig, remote map[string]any, resolver map[string]*mappingTarget, mountID *uuid.UUID, dryRun bool) (map[string]*mappingTarget, error) {
-	paths := make([]string, 0, 2)
-	if primary := strings.TrimSpace(getStringAny(remote, cfg.FieldMapping["department_path"])); primary != "" {
-		paths = append(paths, primary)
-	}
-	for _, path := range getStringListAny(remote, cfg.FieldMapping["department_paths"]) {
-		if path = strings.TrimSpace(path); path != "" && path != paths[0] {
-			paths = append(paths, path)
-		}
-	}
-	if len(paths) == 0 {
-		return resolver, nil
-	}
-
-	// 先算出各路径对应的已映射根（最长前缀），按路径长度升序建，保证父级先就位。
-	// 完全不在任何已映射根下的路径（用户被调到未勾选部门）回退到挂载组织，
-	// 按远端相对路径逐级补齐——这样「跟随用户」不会因缺父节点而失效。
-	type followJob struct {
-		path      string
-		root      string
-		rootLocal uuid.UUID
-	}
-	jobs := make([]followJob, 0, len(paths))
-	for _, raw := range paths {
-		localPath := localDepartmentPath(raw, cfg.StripPrefix)
-		if localPath == "" {
-			continue
-		}
-		var bestKey string
-		var bestTarget *mappingTarget
-		for key, t := range resolver {
-			if key == "" {
-				continue
-			}
-			if localPath == key || strings.HasPrefix(localPath, key+"/") {
-				if len(key) > len(bestKey) {
-					bestKey, bestTarget = key, t
-				}
-			}
-		}
-		if bestTarget == nil || bestKey == "" {
-			// 兜底：挂载组织（没有配置挂载组织则建到根目录，与自动模式一致）。
-			if mountID == nil {
-				continue
-			}
-			jobs = append(jobs, followJob{path: localPath, root: "", rootLocal: *mountID})
-			continue
-		}
-		id := s.ensureTargetDept(tx, cfg, bestTarget, dryRun, nil)
-		if id == nil {
-			continue
-		}
-		jobs = append(jobs, followJob{path: localPath, root: bestKey, rootLocal: *id})
-	}
-	sort.Slice(jobs, func(i, j int) bool {
-		return pathDepth(jobs[i].root) < pathDepth(jobs[j].root)
-	})
-
-	for _, job := range jobs {
-		parentID := job.rootLocal
-		currentPath := job.root
-		relative := job.path
-		if job.root != "" {
-			relative = strings.TrimPrefix(job.path, job.root+"/")
-		}
-		if job.root != "" && !strings.HasPrefix(job.path, job.root+"/") {
-			// 路径就是已映射根本身，无需新建。
-			continue
-		}
-		for _, name := range strings.Split(relative, "/") {
-			if name = strings.TrimSpace(name); name == "" {
-				continue
-			}
-			if currentPath == "" {
-				currentPath = name
-			} else {
-				currentPath += "/" + name
-			}
-			if existing, ok := resolver[currentPath]; ok && existing.kind == "existing" {
-				parentID = existing.localID
-				continue
-			}
-			id, _, err := s.findOrCreateMappedChild(tx, parentID, name, dryRun)
-			if err != nil {
-				return resolver, err
-			}
-			resolver[currentPath] = &mappingTarget{kind: "existing", localID: id}
-			parentID = id
-			if !dryRun {
-				_ = s.upsertBinding(tx, cfg.PlatformType, "department", "mapped:path:"+currentPath, id, currentPath)
-			}
-		}
-	}
-	return resolver, nil
-}
-
-
+// ensureAutomaticDepartments 在自动组织模式下按远端部门的完整路径创建/更新本地部门树，
+// 返回「本地路径 -> 部门ID」索引，便于用户按末级部门精确挂载。
 func (s *DirectorySyncService) ensureAutomaticDepartments(tx *gorm.DB, cfg DirectorySyncConfig, snap *directorySnapshot, mountID *uuid.UUID) (map[string]uuid.UUID, error) {
 	index, err := s.buildDepartmentPathIndex(tx, mountID)
 	if err != nil {
@@ -1643,9 +1519,7 @@ func filterDirectorySnapshot(snap *directorySnapshot, roots []string, cfg Direct
 			effectivePrimary = inScopePaths[0]
 			primaryInScope = true
 		}
-		// keepUser：手动映射模式下，「已同步过的用户即便调去了未勾选的部门」也保留，
-		// 其新部门在 applySnapshot 里按子树规则自动创建后再迁移，避免用户卡在旧部门上。
-		if primaryInScope || (keepUser != nil && keepUser(user)) {
+		if primaryInScope {
 			copyUser := make(map[string]any, len(user))
 			for key, value := range user {
 				copyUser[key] = value
@@ -1655,6 +1529,20 @@ func filterDirectorySnapshot(snap *directorySnapshot, roots []string, cfg Direct
 			}
 			copyUser[pathsField] = inScopePaths
 			filtered.Users = append(filtered.Users, copyUser)
+			continue
+		}
+		// 严格范围：已纳管、但主部门被调到未勾选部门的用户，不进快照用户列表——
+		// 因此不会建部门、不会迁移、不会出现在导入预览里。
+		// 只记录 external_id，供 disableMissingUsers 判定「远端仍在」以免误禁用。
+		if keepUser != nil && keepUser(user) {
+			extID := firstNonEmpty(
+				getStringAny(user, cfg.FieldMapping["external_id"]),
+				getStringAny(user, "externalId"),
+				getStringAny(user, "userId"),
+			)
+			if extID != "" {
+				filtered.OutOfScope = append(filtered.OutOfScope, extID)
+			}
 		}
 	}
 	return filtered
@@ -2367,7 +2255,9 @@ func (s *DirectorySyncService) buildPreviewTree(snap *directorySnapshot, cfg Dir
 // 若其外部账号不在最近一次同步的远端缓冲里（远端已删除/离职），自动禁用并标记
 // 原因「同步用户的来源不存在」。不依赖 binding 表，因此无 user binding 的用户
 // （如历史数据遗漏绑定）也能被正确识别；本地创建的账号不参与，保持原有状态不变。
-func (s *DirectorySyncService) disableMissingUsers(tx *gorm.DB, cfg DirectorySyncConfig, dryRun bool, summary *DirectorySyncSummary) error {
+// keepAlive 是「已纳管但被调到勾选范围之外」的用户 external_id。这类用户本轮快照里
+// 被严格范围策略排除，但远端仍然存在——不能当成已删号禁用，因此豁免。
+func (s *DirectorySyncService) disableMissingUsers(tx *gorm.DB, cfg DirectorySyncConfig, dryRun bool, summary *DirectorySyncSummary, keepAlive []string) error {
 	// 远端“仍存在”的标识集合：缓冲表 = 最近一次同步拉回的全部远端用户
 	extIDs := make(map[string]bool)
 	usernames := make(map[string]bool)
@@ -2387,6 +2277,14 @@ func (s *DirectorySyncService) disableMissingUsers(tx *gorm.DB, cfg DirectorySyn
 			emails[b.Email] = true
 		}
 	}
+	// 范围外但已纳管的用户：本轮远端快照里仍存在（只是部门被调到勾选范围外），
+	// 依 keepAlive 豁免，避免严格范围策略把在职员工误禁用。
+	keep := make(map[string]bool, len(keepAlive))
+	for _, id := range keepAlive {
+		if id = strings.TrimSpace(id); id != "" {
+			keep[id] = true
+		}
+	}
 
 	// 遍历所有「平台来源」的用户（而非仅遍历 binding）
 	var users []model.User
@@ -2401,10 +2299,14 @@ func (s *DirectorySyncService) disableMissingUsers(tx *gorm.DB, cfg DirectorySyn
 		}
 		// 判定远端是否仍存在：优先 external_id（经由 binding）；
 		// 无 binding 或未命中则退用 username/email 匹配远端缓冲。
+		// 范围外已纳管用户（binding 命中 keepAlive）视作仍存在。
 		remoteExists := false
 		var binding model.DirectorySyncBinding
 		if err := tx.Where("provider = ? AND external_type = ? AND local_id = ?", cfg.PlatformType, "user", u.ID).First(&binding).Error; err == nil && binding.ExternalID != "" {
-			remoteExists = extIDs[binding.ExternalID]
+			remoteExists = extIDs[binding.ExternalID] || keep[binding.ExternalID]
+		}
+		if !remoteExists && u.DomainAccount != "" {
+			remoteExists = keep[u.DomainAccount]
 		}
 		if !remoteExists && u.Username != "" {
 			remoteExists = usernames[u.Username]
