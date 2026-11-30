@@ -565,9 +565,14 @@ func (h *OAuthHandler) EndSession(c *gin.Context) {
 	h.clearSession(c)
 	postLogout := c.Query("post_logout_redirect_uri")
 	if postLogout == "" {
+		// 没有 RP 回跳地址时回到 OneAuth 首页；前端注销中间页会先清 SPA 登录态，
+		// 因此首页不会把用户自动送回 portal。
 		postLogout = h.FrontendBase + "/"
 	}
-	c.Redirect(http.StatusFound, postLogout)
+	logoutURL := h.FrontendBase + "/oauth/logout?" + url.Values{
+		"return_to": []string{postLogout},
+	}.Encode()
+	c.Redirect(http.StatusFound, logoutURL)
 }
 
 // --- helpers -----------------------------------

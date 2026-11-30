@@ -14,6 +14,12 @@ function SessionBootstrap({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
+    // 后端 end_session 已清 SSO Cookie；避免用旧 JWT 恢复 profile，直接清 SPA 登录态。
+    if (window.location.pathname === '/oauth/logout') {
+      useAuthStore.getState().clear();
+      setReady(true);
+      return;
+    }
     loadProfile().finally(() => setReady(true));
   }, [loadProfile]);
 
