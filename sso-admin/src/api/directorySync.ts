@@ -140,6 +140,8 @@ export interface DirectorySyncLog {
   id: string;
   provider: string;
   status: string;
+  // manual=页面手动 / scheduled=每日 02:00 定时 / import=用户导入
+  trigger_type?: 'manual' | 'scheduled' | 'import' | string;
   dry_run: boolean;
   started_at: string;
   finished_at: string | null;

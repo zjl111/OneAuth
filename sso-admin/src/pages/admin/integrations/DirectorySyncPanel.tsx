@@ -242,6 +242,22 @@ function mergePendingDepts(list: Department[], pending: Record<string, PendingDe
   return [...roots, ...rootPend];
 }
 
+// 同步日志状态 → 中文标签。后端 status 取值：running / success / partial_success / failed / skipped。
+const SYNC_STATUS_META: Record<string, { color: string; text: string }> = {
+  success: { color: 'success', text: '成功' },
+  partial_success: { color: 'warning', text: '部分成功' },
+  failed: { color: 'error', text: '失败' },
+  running: { color: 'processing', text: '运行中' },
+  skipped: { color: 'default', text: '已跳过' },
+};
+
+// 触发来源 → 中文标签。老数据没有 trigger_type 字段，统一按「手动」显示。
+const SYNC_TRIGGER_META: Record<string, string> = {
+  manual: '手动',
+  scheduled: '定时 02:00',
+  import: '用户导入',
+};
+
 function emptyConfig(): DirectorySyncConfig {
   return {
     enabled: false,
@@ -422,13 +438,11 @@ export default function DirectorySyncPanel() {
         (a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.name.localeCompare(b.name),
       );
       setUserGroups(sortedGroups);
-      // 未配置默认用户组时，自动默认选中第一个用户组，免去手动选择
-      const resolvedDefaultGroupIds =
-        cfg.default_group_ids && cfg.default_group_ids.length > 0
-          ? cfg.default_group_ids
-          : sortedGroups.length > 0
-            ? [sortedGroups[0].id]
-            : [];
+      // 未配置默认用户组时**保持为空**，不再"自动选中第一个组"。
+      // 旧行为是取排序第一的组（线上恰好是「销售」）静默填进表单，任何一次保存都会把它写进配置，
+      // 于是此后所有同步/导入/扫码建号的新用户都被加进「销售」组，且界面上看不出是谁设的。
+      // 默认组属于"会改用户权限"的配置，必须由管理员显式选择。
+      const resolvedDefaultGroupIds = cfg.default_group_ids ?? [];
       setDefaultGroupIds(resolvedDefaultGroupIds);
       form.setFieldsValue({
         ...emptyConfig(),
@@ -940,6 +954,17 @@ export default function DirectorySyncPanel() {
     setMappingOpen(false);
   };
 
+  // 打开「同步日志」时重新拉取：旧实现只用页面加载时的快照，
+  // 刚跑完的同步（尤其失败的）在弹窗里看不到，等于白跑一趟。
+  const openLogs = async () => {
+    setLogsOpen(true);
+    try {
+      setLogs(await directorySyncApi.logs());
+    } catch {
+      // 拉取失败就继续展示已有数据，不打断用户
+    }
+  };
+
   // 同步用户（仅拉取）：拉取远端通讯录 → 写入缓冲表 → 刷新下方预览；不创建/修改/禁用任何用户。
   // 真正建号由「导入选中/导入全部」负责（区别于「用户导入」按钮本身，它只读缓冲表、不触发同步）。
   const doSyncUsers = async () => {
@@ -1438,7 +1463,7 @@ export default function DirectorySyncPanel() {
               <Select
                 mode="multiple"
                 allowClear
-                placeholder={userGroups.length ? '选择用户组' : '暂无用户组'}
+                placeholder={userGroups.length ? '未选择则不加入任何用户组' : '暂无用户组'}
                 options={userGroups.map((g) => ({ label: g.name, value: g.id }))}
                 showSearch
                 optionFilterProp="label"
@@ -1835,7 +1860,7 @@ export default function DirectorySyncPanel() {
           <Button icon={<EditOutlined />} onClick={() => setMappingOpen(true)}>
             字段映射
           </Button>
-          <Button icon={<HistoryOutlined />} onClick={() => setLogsOpen(true)}>
+          <Button icon={<HistoryOutlined />} onClick={openLogs}>
             同步日志
           </Button>
           <Button icon={<PlayCircleOutlined />} onClick={doPreview}>
@@ -1928,7 +1953,7 @@ export default function DirectorySyncPanel() {
                   value={groupRules[idx]?.group_ids || []}
                   onChange={(v) => updateGroupRule(idx, { group_ids: v })}
                   options={userGroups.map((g) => ({ label: g.name, value: g.id }))}
-                  placeholder={userGroups.length ? '选择用户组' : '暂无用户组'}
+                  placeholder={userGroups.length ? '未选择则不加入任何用户组' : '暂无用户组'}
                   showSearch
                   optionFilterProp="label"
                   style={{ width: '100%' }}
@@ -2048,7 +2073,19 @@ export default function DirectorySyncPanel() {
           scroll={{ y: 420 }}
           columns={[
             { title: '时间', dataIndex: 'started_at', render: (v) => (v ? new Date(v).toLocaleString('zh-CN', { hour12: false }) : '-') },
-            { title: '状态', dataIndex: 'status' },
+            {
+              title: '触发方式',
+              dataIndex: 'trigger_type',
+              render: (v) => SYNC_TRIGGER_META[v as string] || '手动',
+            },
+            {
+              title: '状态',
+              dataIndex: 'status',
+              render: (v) => {
+                const meta = SYNC_STATUS_META[v as string];
+                return <Tag color={meta?.color}>{meta?.text || v || '-'}</Tag>;
+              },
+            },
             { title: '模式', dataIndex: 'dry_run', render: (v) => (v ? '预览' : '正式') },
             { title: '新增部门', dataIndex: 'department_created' },
             { title: '新增用户', dataIndex: 'user_created' },
