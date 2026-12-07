@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -468,6 +469,10 @@ func (s *WeComService) loadDirectorySyncConfig() DirectorySyncConfig {
 	}
 	cfg.EmailStrategy = strings.TrimSpace(s.cfg.Get("directory_sync", "email_strategy"))
 	cfg.EmailDomain = strings.TrimSpace(s.cfg.Get("directory_sync", "email_domain"))
+	// 部门解析需要：远端路径前缀（strip_prefix）与挂载根部门（mount_department_id），
+	// 二者决定「远端路径 → 本地路径」的坐标系，缺一不可。
+	cfg.StripPrefix = strings.TrimSpace(s.cfg.Get("directory_sync", "strip_prefix"))
+	cfg.MountDepartmentID = strings.TrimSpace(s.cfg.Get("directory_sync", "mount_department_id"))
 	if raw := strings.TrimSpace(s.cfg.Get("directory_sync", "department_mappings")); raw != "" {
 		var maps []DepartmentMapping
 		if err := json.Unmarshal([]byte(raw), &maps); err == nil {
@@ -494,32 +499,166 @@ func detailEmail(d *wecomUserDetail) string {
 	return d.BizMail
 }
 
-// resolveDepartmentByWeComID 用企微返回的部门 ID（优先主部门 main_department，否则第一个）
-// 在 directory_sync 已配置的部门匹配（department_mappings）中查找对应的本地部门 ID 并返回。
-// 直接复用已有的「远端部门 ID -> 本地部门」匹配数据，不另建映射机制；
-// 仅匹配 Include=true 的匹配项，与同步建号行为一致；无匹配（未做匹配/未勾选）时返回 nil，避免填脏数据。
+// resolveDepartmentByWeComID 把企微返回的部门列表解析成本地部门 ID。
+//
+// 与「目录同步」的 resolveUserDepartment 保持同一口径：**取用户所有路径中最深（最具体）的目标**，
+// 而不是看到主部门就返回。企微成员的典型形态是「主部门=上级 + 兼职含末级小组」，
+// 旧实现只查主部门的 external_id，此时要么匹配不到（部门留空）、要么挂到上级部门，
+// 导致「扫码建号的人位置不对/不在末级小组里」。
+//
+// 解析顺序：
+//  1. 精确命中 department_mappings 的 remote_external_id（主部门优先，其次兼职部门）；
+//  2. 精确未命中时按远端路径兜底：本地部门树同路径 → 映射前缀（取最深）。
+//
+// 未做部门匹配/未勾选时返回 nil，避免填脏数据。
 func (s *WeComService) resolveDepartmentByWeComID(detail *wecomUserDetail) *uuid.UUID {
 	if detail == nil || len(detail.Department) == 0 {
 		return nil
 	}
-	pick := detail.MainDepartment
-	if pick == 0 {
-		pick = detail.Department[0]
-	}
-	ext := strconv.Itoa(pick)
 	cfg := s.loadDirectorySyncConfig()
-	for _, m := range cfg.DepartmentMappings {
-		if !m.Include {
-			continue
+
+	// 候选部门：主部门排在最前，其余兼职部门随后（保持集合语义，避免重复）。
+	candidates := make([]int, 0, len(detail.Department)+1)
+	if detail.MainDepartment != 0 {
+		candidates = append(candidates, detail.MainDepartment)
+	}
+	for _, id := range detail.Department {
+		if id != detail.MainDepartment {
+			candidates = append(candidates, id)
 		}
-		if strings.TrimSpace(m.RemoteExternalID) != ext {
-			continue
-		}
-		if id, err := uuid.Parse(strings.TrimSpace(m.LocalDepartmentID)); err == nil {
-			return &id
+	}
+
+	if id := matchMappingByExternalID(cfg, candidates); id != nil {
+		return id
+	}
+	return s.matchDepartmentByRemotePath(cfg, candidates)
+}
+
+// matchMappingByExternalID 按企微部门 ID 精确匹配 department_mappings，按 ids 顺序返回首个命中。
+func matchMappingByExternalID(cfg DirectorySyncConfig, ids []int) *uuid.UUID {
+	for _, id := range ids {
+		ext := strconv.Itoa(id)
+		for _, m := range cfg.DepartmentMappings {
+			if !m.Include || strings.TrimSpace(m.RemoteExternalID) != ext {
+				continue
+			}
+			if uid, err := uuid.Parse(strings.TrimSpace(m.LocalDepartmentID)); err == nil {
+				return &uid
+			}
 		}
 	}
 	return nil
+}
+
+// matchDepartmentByRemotePath 路径兜底：适用于「只勾选了父部门、用户挂在子部门」的场景。
+// 对每个候选部门按「最深优先」尝试：
+//  1. 本地部门树存在同名路径（同步已建出该子部门）→ 直接用。
+//  2. 否则找 department_mappings 中作为其祖先的最具体映射（父部门兜底）。
+func (s *WeComService) matchDepartmentByRemotePath(cfg DirectorySyncConfig, ids []int) *uuid.UUID {
+	remotePaths := s.wecomDepartmentPathIndex()
+	if len(remotePaths) == 0 {
+		return nil
+	}
+	mountID, _ := parseOptionalUUID(cfg.MountDepartmentID)
+	return matchDepartmentByRemotePathFrom(cfg, ids, remotePaths, s.localDepartmentPathIndex(mountID))
+}
+
+// matchDepartmentByRemotePathFrom 是 matchDepartmentByRemotePath 的纯逻辑部分（便于单测）。
+func matchDepartmentByRemotePathFrom(cfg DirectorySyncConfig, ids []int, remotePaths map[int]string, localByPath map[string]uuid.UUID) *uuid.UUID {
+	if len(remotePaths) == 0 {
+		return nil
+	}
+
+	type cand struct {
+		remote string
+		local  string
+	}
+	cands := make([]cand, 0, len(ids))
+	for _, id := range ids {
+		remote := trimSlashes(remotePaths[id])
+		if remote == "" {
+			continue
+		}
+		cands = append(cands, cand{remote: remote, local: trimSlashes(localDepartmentPath(remote, cfg.StripPrefix))})
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		return pathDepth(cands[i].local) > pathDepth(cands[j].local)
+	})
+
+	for _, c := range cands {
+		if c.local == "" {
+			continue // 该路径正好等于 strip_prefix，整条被裁掉，无法作为目标
+		}
+		if id, ok := localByPath[c.local]; ok {
+			return &id
+		}
+		var bestID *uuid.UUID
+		bestDepth := -1
+		for _, m := range cfg.DepartmentMappings {
+			if !m.Include || strings.TrimSpace(m.LocalDepartmentID) == "" {
+				continue
+			}
+			mp := trimSlashes(m.RemotePath)
+			if mp == "" {
+				continue
+			}
+			if c.remote != mp && !strings.HasPrefix(c.remote, mp+"/") {
+				continue
+			}
+			if d := pathDepth(mp); d > bestDepth {
+				if uid, err := uuid.Parse(strings.TrimSpace(m.LocalDepartmentID)); err == nil {
+					bestID = &uid
+					bestDepth = d
+				}
+			}
+		}
+		if bestID != nil {
+			return bestID
+		}
+	}
+	return nil
+}
+
+// wecomDepartmentPathIndex 返回 企微部门 ID → 远端全路径。拉取失败返回 nil（调用方按「无匹配」处理，不阻断建号）。
+func (s *WeComService) wecomDepartmentPathIndex() map[int]string {
+	tree, err := s.FetchDirectoryDepartments()
+	if err != nil || len(tree) == 0 {
+		return nil
+	}
+	out := make(map[int]string, 64)
+	var walk func(list []DirectoryDepartment)
+	walk = func(list []DirectoryDepartment) {
+		for _, d := range list {
+			if id, convErr := strconv.Atoi(firstNonEmpty(d.ExternalID, d.ID)); convErr == nil && d.Path != "" {
+				out[id] = d.Path
+			}
+			walk(d.Children)
+		}
+	}
+	walk(tree)
+	return out
+}
+
+// localDepartmentPathIndex 返回 本地部门「相对挂载根的路径」→ 部门 ID。
+func (s *WeComService) localDepartmentPathIndex(mountID *uuid.UUID) map[string]uuid.UUID {
+	out := make(map[string]uuid.UUID)
+	if s.userRepo == nil {
+		return out
+	}
+	var depts []model.Department
+	if err := s.userRepo.DB().Find(&depts).Error; err != nil {
+		return out
+	}
+	byID := make(map[uuid.UUID]model.Department, len(depts))
+	for _, d := range depts {
+		byID[d.ID] = d
+	}
+	for _, d := range depts {
+		if p, ok := departmentRelativePath(d.ID, mountID, byID); ok && p != "" {
+			out[p] = d.ID
+		}
+	}
+	return out
 }
 
 // isDepartedName 判断一个姓名是否标记为已离职：企微对未删除但已离职的成员，
