@@ -169,7 +169,9 @@ func (h *DirectorySyncHandler) ResolveBufferConflict(c *gin.Context) {
 }
 
 func (h *DirectorySyncHandler) Logs(c *gin.Context) {
-	logs, err := h.Service.LatestLogs(10)
+	// 取 50 条而不是 10 条：调试期手动点几次就能把 10 条刷满，
+	// 把「昨晚 02:00 到底跑没跑」这条关键记录挤出视野。
+	logs, err := h.Service.LatestLogs(50)
 	if err != nil {
 		response.ServerError(c, err.Error())
 		return

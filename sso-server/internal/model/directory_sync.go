@@ -31,6 +31,9 @@ type DirectorySyncLog struct {
 	ID                 uuid.UUID  `gorm:"type:char(36);primaryKey" json:"id"`
 	Provider           string     `gorm:"size:50;not null;index" json:"provider"`
 	Status             string     `gorm:"size:20;not null;index" json:"status"`
+	// TriggerType 触发来源：manual=页面手动（执行同步/同步用户/预览）、scheduled=每日 02:00 定时、import=用户导入。
+	// 列名不用 trigger（SQLite 保留字），避免裸 SQL 查询时报语法错误。
+	TriggerType        string     `gorm:"column:trigger_type;size:20;not null;default:manual" json:"trigger_type"`
 	DryRun             bool       `gorm:"default:false" json:"dry_run"`
 	StartedAt          time.Time  `json:"started_at"`
 	FinishedAt         *time.Time `json:"finished_at"`

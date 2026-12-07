@@ -577,36 +577,146 @@ func (s *DirectorySyncService) FetchDepartments() ([]DirectoryDepartment, error)
 	return resp.Data, nil
 }
 
-func (s *DirectorySyncService) Sync(dryRun bool) (*DirectorySyncSummary, error) {
-	cfg := s.LoadConfig(false)
-	if err := validateDirectoryConfig(cfg, true); err != nil {
-		return nil, err
+// 同步日志的触发来源（sso_directory_sync_log.trigger_type）。
+// 手动操作与定时任务共用一张表，没有这个字段时无法区分「昨晚到底有没有自动跑」。
+const (
+	SyncTriggerManual    = "manual"    // 页面手动触发（执行同步 / 同步用户 / 预览）
+	SyncTriggerScheduled = "scheduled" // 每日 02:00 定时任务
+	SyncTriggerImport    = "import"    // 用户导入
+)
+
+// 同步日志状态。
+const (
+	SyncStatusRunning = "running"
+	SyncStatusSuccess = "success"
+	SyncStatusFailed  = "failed"
+	SyncStatusSkipped = "skipped" // 定时任务因开关关闭等原因主动跳过
+)
+
+// beginSyncLog 创建一条 running 日志行，并顺手清理历史僵尸行。
+//
+// 注意：调用方必须在拿到 logRow 后立刻 defer guardSyncLog，否则中途 panic / 提前 return
+// 会让日志永远停在 running（生产库曾累积两条：2026-08-21 18:28、2026-12-07 10:52）。
+func (s *DirectorySyncService) beginSyncLog(cfg DirectorySyncConfig, dryRun bool, trigger string) (*model.DirectorySyncLog, error) {
+	s.cleanupStaleRunningLogs()
+	if trigger == "" {
+		trigger = SyncTriggerManual
 	}
-	summary := &DirectorySyncSummary{DryRun: dryRun, Status: "success"}
 	logRow := &model.DirectorySyncLog{
-		Provider:  cfg.PlatformType,
-		Status:    "running",
-		DryRun:    dryRun,
-		StartedAt: time.Now(),
+		Provider:    cfg.PlatformType,
+		Status:      SyncStatusRunning,
+		TriggerType: trigger,
+		DryRun:      dryRun,
+		StartedAt:   time.Now(),
 	}
 	if err := s.db.Create(logRow).Error; err != nil {
 		return nil, err
 	}
+	return logRow, nil
+}
+
+// cleanupStaleRunningLogs 把超过 2 小时仍是 running 的历史行标记为 failed。
+// 新版本有 defer 兜底后不会再产生这类行，这一步只是清理旧版本残留，让日志页不再显示假"运行中"。
+func (s *DirectorySyncService) cleanupStaleRunningLogs() {
+	cutoff := time.Now().Add(-2 * time.Hour)
+	s.db.Model(&model.DirectorySyncLog{}).
+		Where("status = ? AND started_at < ?", SyncStatusRunning, cutoff).
+		Updates(map[string]any{
+			"status":      SyncStatusFailed,
+			"finished_at": time.Now(),
+			"message":     "同步进程中断（历史残留，已自动标记）",
+		})
+}
+
+// guardSyncLog 保证日志行一定落到终态：
+//   - panic → 记为 failed 并保留栈（re-panic，交给上层中间件）；
+//   - 提前 return 且没写 message → 记为 failed「同步未正常结束」。
+//
+// 必须紧跟 beginSyncLog 之后 defer 调用。
+func (s *DirectorySyncService) guardSyncLog(logRow *model.DirectorySyncLog, summary *DirectorySyncSummary) {
+	if logRow == nil {
+		return
+	}
+	if r := recover(); r != nil {
+		summary.Status = SyncStatusFailed
+		summary.Message = fmt.Sprintf("同步异常中断：%v", r)
+		s.finishLog(logRow, summary)
+		panic(r)
+	}
+	if logRow.FinishedAt != nil {
+		return
+	}
+	if summary.Status == "" {
+		summary.Status = SyncStatusFailed
+	}
+	// 状态仍是 success 但没有任何说明 → 属于「走到一半提前返回」，不能记成功。
+	if summary.Status == SyncStatusSuccess && summary.Message == "" {
+		summary.Status = SyncStatusFailed
+	}
+	if summary.Status != SyncStatusSuccess && summary.Message == "" {
+		summary.Message = "同步未正常结束（提前返回或进程中断）"
+	}
+	s.finishLog(logRow, summary)
+}
+
+// RecordSkipped 记录一次被跳过的定时同步（如「启用同步」为关闭），让日志页能自证「为什么没跑」。
+// 同一天最多写一条，避免长期关闭时日志被刷屏。
+func (s *DirectorySyncService) RecordSkipped(cfg DirectorySyncConfig, reason string) {
+	now := time.Now()
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	var n int64
+	s.db.Model(&model.DirectorySyncLog{}).
+		Where("trigger_type = ? AND status = ? AND started_at >= ?", SyncTriggerScheduled, SyncStatusSkipped, dayStart).
+		Count(&n)
+	if n > 0 {
+		return
+	}
+	row := &model.DirectorySyncLog{
+		Provider:    cfg.PlatformType,
+		Status:      SyncStatusSkipped,
+		TriggerType: SyncTriggerScheduled,
+		StartedAt:   now,
+		FinishedAt:  &now,
+		Message:     reason,
+	}
+	_ = s.db.Create(row).Error
+}
+
+func (s *DirectorySyncService) Sync(dryRun bool) (*DirectorySyncSummary, error) {
+	return s.syncInternal(dryRun, SyncTriggerManual)
+}
+
+// syncInternal 完整同步的实际实现：拉取远端 → 写缓冲表 → 应用到用户（含禁用缺失用户）。
+func (s *DirectorySyncService) syncInternal(dryRun bool, trigger string) (*DirectorySyncSummary, error) {
+	cfg := s.LoadConfig(false)
+	summary := &DirectorySyncSummary{DryRun: dryRun, Status: SyncStatusSuccess}
+	// 日志行先建、校验后置：旧版本把 validateDirectoryConfig 放在建行之前，
+	// 配置不合法（如 strip_prefix 与勾选部门同名）时直接 return，数据库零痕迹，
+	// 表现为「每晚自动同步」实际每晚都在校验阶段失败，但页面上完全看不出来。
+	logRow, err := s.beginSyncLog(cfg, dryRun, trigger)
+	if err != nil {
+		return nil, err
+	}
+	defer s.guardSyncLog(logRow, summary)
+
+	if err := validateDirectoryConfig(cfg, true); err != nil {
+		summary.Status = SyncStatusFailed
+		summary.Message = "配置校验未通过：" + err.Error()
+		return summary, err
+	}
 
 	snap, err := s.fetchCombinedSnapshot(cfg)
 	if err != nil {
-		summary.Status = "failed"
+		summary.Status = SyncStatusFailed
 		summary.Message = err.Error()
-		s.finishLog(logRow, summary)
 		return summary, err
 	}
 
 	// 持久化到缓冲表，供「用户导入」弹窗展示，无需重复拉取远端。
 	// 这是完整同步结果的一部分；若失败必须让本次同步报错，避免成功状态下仍展示旧快照。
 	if err := s.storeSnapshot(snap, cfg); err != nil {
-		summary.Status = "failed"
+		summary.Status = SyncStatusFailed
 		summary.Message = "写入用户导入预览失败: " + err.Error()
-		s.finishLog(logRow, summary)
 		return summary, err
 	}
 
@@ -614,7 +724,7 @@ func (s *DirectorySyncService) Sync(dryRun bool) (*DirectorySyncSummary, error) 
 		return s.applySnapshot(tx, cfg, snap, dryRun, summary, nil)
 	})
 	if err != nil {
-		summary.Status = "failed"
+		summary.Status = SyncStatusFailed
 		summary.Message = err.Error()
 	} else {
 		summary.Message = "同步完成"
@@ -626,41 +736,43 @@ func (s *DirectorySyncService) Sync(dryRun bool) (*DirectorySyncSummary, error) 
 	return summary, nil
 }
 
-// SyncUsers 完整的目录同步（拉取远端 → 写入缓冲表 → 应用到用户）。
-// 供每日凌晨 2 点的定时任务调用（自动创建/更新/禁用用户）。
+// SyncUsers 手动触发的完整同步（页面「执行同步」）。
 func (s *DirectorySyncService) SyncUsers() (*DirectorySyncSummary, error) {
-	return s.Sync(false)
+	return s.syncInternal(false, SyncTriggerManual)
+}
+
+// SyncScheduled 每日 02:00 定时任务入口：行为与手动「执行同步」完全一致，
+// 仅日志触发来源记为 scheduled，便于区分「定时跑的」与「人工点的」。
+func (s *DirectorySyncService) SyncScheduled() (*DirectorySyncSummary, error) {
+	return s.syncInternal(false, SyncTriggerScheduled)
 }
 
 // Pull 仅拉取远端通讯录并写入缓冲表，刷新「用户导入」预览，不创建/修改/禁用任何用户。
 // 供手动「同步用户」按钮调用；真正建号由「导入选中/导入全部」（ImportUsers）负责。
 func (s *DirectorySyncService) Pull() (*DirectorySyncSummary, error) {
 	cfg := s.LoadConfig(false)
+	summary := &DirectorySyncSummary{DryRun: false, Status: SyncStatusSuccess}
+	logRow, err := s.beginSyncLog(cfg, false, SyncTriggerManual)
+	if err != nil {
+		return nil, err
+	}
+	defer s.guardSyncLog(logRow, summary)
+
 	if err := validateDirectoryConfig(cfg, true); err != nil {
-		return nil, err
-	}
-	summary := &DirectorySyncSummary{DryRun: false, Status: "success"}
-	logRow := &model.DirectorySyncLog{
-		Provider:  cfg.PlatformType,
-		Status:    "running",
-		DryRun:    false,
-		StartedAt: time.Now(),
-	}
-	if err := s.db.Create(logRow).Error; err != nil {
-		return nil, err
+		summary.Status = SyncStatusFailed
+		summary.Message = "配置校验未通过：" + err.Error()
+		return summary, err
 	}
 	snap, err := s.fetchCombinedSnapshot(cfg)
 	if err != nil {
-		summary.Status = "failed"
+		summary.Status = SyncStatusFailed
 		summary.Message = err.Error()
-		s.finishLog(logRow, summary)
 		return summary, err
 	}
 	// 只写缓冲表刷新预览；不 applySnapshot（不创建/更新/禁用用户，不加默认组）。
 	if err := s.storeSnapshot(snap, cfg); err != nil {
-		summary.Status = "failed"
+		summary.Status = SyncStatusFailed
 		summary.Message = "拉取成功但写入缓冲失败: " + err.Error()
-		s.finishLog(logRow, summary)
 		return summary, err
 	}
 	summary.Message = "拉取完成，已刷新可导入的通讯录（仅拉取，未创建/修改用户）"
@@ -838,18 +950,17 @@ func (s *DirectorySyncService) computePreviewItem(tx *gorm.DB, cfg DirectorySync
 // 仅处理缓冲表内的用户，且不会触发「禁用远端缺失用户」（避免影响未勾选的人）。
 func (s *DirectorySyncService) ImportUsers(externalIDs []string, groupIDs []string) (*DirectorySyncSummary, error) {
 	cfg := s.LoadConfig(false)
+	summary := &DirectorySyncSummary{DryRun: false, Status: SyncStatusSuccess}
+	logRow, err := s.beginSyncLog(cfg, false, SyncTriggerImport)
+	if err != nil {
+		return nil, err
+	}
+	defer s.guardSyncLog(logRow, summary)
+
 	if err := validateDirectoryConfig(cfg, true); err != nil {
-		return nil, err
-	}
-	summary := &DirectorySyncSummary{DryRun: false, Status: "success"}
-	logRow := &model.DirectorySyncLog{
-		Provider:  cfg.PlatformType,
-		Status:    "running",
-		DryRun:    false,
-		StartedAt: time.Now(),
-	}
-	if err := s.db.Create(logRow).Error; err != nil {
-		return nil, err
+		summary.Status = SyncStatusFailed
+		summary.Message = "配置校验未通过：" + err.Error()
+		return summary, err
 	}
 
 	// 从缓冲表读取待导入数据，不再重复拉取远端。
