@@ -18,6 +18,8 @@ interface LogTableProps<T> {
   fetcher: Fetcher<T>;
   columns: TableColumnsType<T>;
   filters?: LogFilter[];
+  /** 横向滚动兜底宽度；不传时按列总宽自适应 */
+  scrollX?: number;
 }
 
 function fmtTime(v: string) {
@@ -116,7 +118,7 @@ function LogsStrategyPanel() {
   );
 }
 
-function LogTable<T extends { id: number }>({ fetcher, columns, filters = [] }: LogTableProps<T>) {
+function LogTable<T extends { id: number }>({ fetcher, columns, filters = [], scrollX }: LogTableProps<T>) {
   const [data, setData] = useState<T[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -193,6 +195,7 @@ function LogTable<T extends { id: number }>({ fetcher, columns, filters = [] }: 
         loading={loading}
         dataSource={data}
         columns={columns}
+        scroll={{ x: scrollX ?? 'max-content' }}
         onChange={(pageInfo, _filters, sorter) => {
           const activeSorter = Array.isArray(sorter) ? sorter[0] : sorter;
           const nextSorting = activeSorter?.order
@@ -220,18 +223,20 @@ const loginColumns: TableColumnsType<LoginLog> = [
     title: '用户名',
     dataIndex: 'username',
     sorter: true,
-    width: 220,
+    width: 160,
+    ellipsis: true,
     render: (_, r) => {
       const name = r.display_name || r.username;
       return name && r.username && name !== r.username ? `${name}(${r.username})` : r.username;
     },
   },
-  { title: 'IP', dataIndex: 'ip_address', width: 140, sorter: true },
+  { title: 'IP', dataIndex: 'ip_address', width: 124, sorter: true },
   {
     title: '登录城市',
     dataIndex: 'province',
     sorter: true,
-    width: 150,
+    width: 110,
+    ellipsis: true,
     render: (_, r) => {
       const p = (r as any).province || '';
       const c = (r as any).city || '';
@@ -246,17 +251,17 @@ const loginColumns: TableColumnsType<LoginLog> = [
       return p || c;
     },
   },
-  { title: '运营商', dataIndex: 'isp', width: 100, sorter: true, render: (v) => v || '—' },
+  { title: '运营商', dataIndex: 'isp', width: 90, sorter: true, ellipsis: true, render: (v) => v || '—' },
   {
     title: '状态',
     dataIndex: 'status',
     sorter: true,
-    width: 90,
+    width: 80,
     render: (v) => (v === 'success' ? <Tag color="green">成功</Tag> : <Tag color="red">失败</Tag>),
   },
-  { title: '消息', dataIndex: 'message', width: 160, ellipsis: true, sorter: true },
+  { title: '消息', dataIndex: 'message', width: 150, ellipsis: true, sorter: true, render: (v) => v || '—' },
   { title: '用户代理', dataIndex: 'user_agent', ellipsis: true, sorter: true, render: (v: string) => v || '—' },
-  { title: '时间', dataIndex: 'created_at', width: 170, sorter: true, defaultSortOrder: 'descend', render: fmtTime },
+  { title: '时间', dataIndex: 'created_at', width: 168, sorter: true, defaultSortOrder: 'descend', render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{fmtTime(v)}</span> },
 ];
 
 // 把审计中间件产出的 action / resource 翻成中文
@@ -319,7 +324,8 @@ const operationColumns: TableColumnsType<OperationLog> = [
     title: '用户',
     dataIndex: 'username',
     sorter: true,
-    width: 220,
+    width: 150,
+    ellipsis: true,
     render: (_, r) => {
       const name = r.display_name || r.username;
       return name && r.username && name !== r.username ? `${name}(${r.username})` : r.username;
@@ -329,21 +335,22 @@ const operationColumns: TableColumnsType<OperationLog> = [
     title: '资源',
     dataIndex: 'resource_type',
     sorter: true,
-    width: 110,
+    width: 76,
     render: (v: string) => <Tag>{RESOURCE_LABEL[v] || v}</Tag>,
   },
   {
     title: '操作',
     dataIndex: 'action',
     sorter: true,
-    width: 160,
+    width: 110,
+    ellipsis: true,
     render: (v: string, r) => <span style={{ fontWeight: 500 }}>{translateAction(v, r.resource_type)}</span>,
   },
   {
     title: '目标名称',
     dataIndex: 'resource_id',
     sorter: true,
-    width: 260,
+    width: 176,
     ellipsis: true,
     render: (_, r) => {
       const name = (r as OperationLog & { resource_name?: string }).resource_name;
@@ -353,19 +360,19 @@ const operationColumns: TableColumnsType<OperationLog> = [
   {
     title: '输出',
     dataIndex: 'output',
-    width: 280,
+    width: 116,
     sorter: true,
     render: (v: string) => <LongLogText value={v} />,
   },
-  { title: 'IP', dataIndex: 'ip_address', width: 140, sorter: true },
+  { title: 'IP', dataIndex: 'ip_address', width: 122, sorter: true },
   {
     title: '状态码',
     dataIndex: 'status',
     sorter: true,
-    width: 80,
+    width: 74,
     render: (v: number) => (v >= 400 ? <Tag color="red">{v}</Tag> : <Tag color="green">{v}</Tag>),
   },
-  { title: '时间', dataIndex: 'created_at', width: 170, sorter: true, defaultSortOrder: 'descend', render: fmtTime },
+  { title: '时间', dataIndex: 'created_at', width: 168, sorter: true, defaultSortOrder: 'descend', render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{fmtTime(v)}</span> },
 ];
 
 const accessColumns: TableColumnsType<AccessLog> = [
@@ -373,20 +380,22 @@ const accessColumns: TableColumnsType<AccessLog> = [
     title: '用户',
     dataIndex: 'username',
     sorter: true,
-    width: 220,
+    width: 160,
+    ellipsis: true,
     render: (_, r) => {
       const name = r.display_name || r.username;
       return name && r.username && name !== r.username ? `${name}(${r.username})` : r.username;
     },
   },
-  { title: '应用名称', dataIndex: 'client_name', width: 200, sorter: true },
-  { title: 'Client ID', dataIndex: 'client_id', width: 200, sorter: true },
-  { title: 'IP', dataIndex: 'ip_address', width: 140, sorter: true },
+  { title: '应用名称', dataIndex: 'client_name', width: 170, sorter: true, ellipsis: true },
+  { title: 'Client ID', dataIndex: 'client_id', width: 180, sorter: true, ellipsis: true },
+  { title: 'IP', dataIndex: 'ip_address', width: 124, sorter: true },
   {
     title: '登录城市',
     dataIndex: 'province',
     sorter: true,
-    width: 150,
+    width: 110,
+    ellipsis: true,
     render: (_, r) => {
       const p = (r as any).province || '';
       const c = (r as any).city || '';
@@ -401,7 +410,7 @@ const accessColumns: TableColumnsType<AccessLog> = [
       return p || c;
     },
   },
-  { title: '时间', dataIndex: 'created_at', sorter: true, defaultSortOrder: 'descend', render: fmtTime },
+  { title: '时间', dataIndex: 'created_at', width: 168, sorter: true, defaultSortOrder: 'descend', render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{fmtTime(v)}</span> },
 ];
 
 
@@ -418,6 +427,7 @@ export default function LogsPage() {
                 <LogTable<LoginLog>
                   fetcher={logApi.login}
                   columns={loginColumns}
+                  scrollX={1000}
                   filters={[{ key: 'username', placeholder: '姓名 / 用户名' }]}
                 />
               ),
@@ -429,6 +439,7 @@ export default function LogsPage() {
                 <LogTable<OperationLog>
                   fetcher={logApi.operation}
                   columns={operationColumns}
+                  scrollX={1000}
                   filters={[
                     { key: 'username', placeholder: '用户' },
                     {
@@ -448,6 +459,7 @@ export default function LogsPage() {
                 <LogTable<AccessLog>
                   fetcher={logApi.access}
                   columns={accessColumns}
+                  scrollX={960}
                   filters={[
                     { key: 'username', placeholder: '用户' },
                     { key: 'client_id', placeholder: 'Client ID' },

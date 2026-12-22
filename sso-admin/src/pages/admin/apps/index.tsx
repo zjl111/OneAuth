@@ -358,10 +358,10 @@ export default function AppListPage() {
           width: 540,
           content: (
             <div>
-              <Paragraph copyable={{ icon: <CopyOutlined /> }}>
+              <Paragraph copyable={{ text: c.client_id, icon: <CopyOutlined /> }}>
                 <b>客户端 ID：</b>{c.client_id}
               </Paragraph>
-              <Paragraph copyable>
+              <Paragraph copyable={{ text: r.client_secret }}>
                 <b>客户端密钥：</b><code>{r.client_secret}</code>
               </Paragraph>
             </div>
